@@ -15,7 +15,8 @@
 #   pull             fast-forward main (autostash local edits), then relink
 #   status           branch, dirty files and link health of the clone
 #   doctor [lens]    problems-only report of host against repo; -v lists matches
-#                    lens: clone, files, symlinks, brew, mise, or all (verbose)
+#                    lens: clone, files, symlinks, brew, mise, cargo, or all
+#                    (all is every lens, verbose)
 #   ingest [--apply] print local edits ($HOME and the clone) as a patch against
 #                    the repo; --apply applies it to the dev checkout
 #
@@ -210,20 +211,29 @@ cmd_status() {
 # ── doctor ────────────────────────────────────────────────────────────────────
 # Visual language:
 #   ✓  green  — matches
-#   ~  yellow — differs
-#   ✗  red    — missing entirely
+#   ✗  red    — missing: recorded in the repo, absent from the host
+#   ~  yellow — differs, or outdated: installed, a newer release exists
+#   +  cyan   — unrecorded: installed on the host, absent from the repo
 #   -  dim    — skipped (tool not available)
 #
 # Symbol grammar:
-#   →   symlink currently points to (only here)
+#   →   currently points to, or would upgrade to
 #   $   shell command to run to fix
 #   -/+ removed/added lines in a diff
 #
 # By default only problems print: ✓/- are hidden and section headers appear
 # lazily, the first time a problem lands under them. -v/all restores the full
-# per-lens listing. _ISSUES tallies the summary.
+# per-lens listing.
+#
+# Missing and differing are problems: they count in _ISSUES and fail the
+# report. Outdated and unrecorded are advisories: each lens prints one count
+# line for them (-v lists the items) and the exit status ignores them. A
+# version pinned to "latest" is outdated most days; that must not turn every
+# run red.
 VERBOSE=0
 _ISSUES=0
+_OUTDATED=0
+_UNRECORDED=0
 _PENDING=""
 
 _flush()   { [[ -n "$_PENDING" ]] && printf "\n\033[1m── %s\033[0m\n" "$_PENDING"; _PENDING=""; }
@@ -235,6 +245,27 @@ _diff()    { _flush; _ISSUES=$((_ISSUES+1)); printf "  \033[33m~  %s\033[0m\n" "
 _missing() { _flush; _ISSUES=$((_ISSUES+1)); printf "  \033[31m✗  %s\033[0m\n" "$*"; }
 _fix()     { printf "     \033[2m\$  %s\033[0m\n" "$*"; }
 _detail()  { printf "     \033[2m%s\033[0m\n" "$*"; }
+
+# _advisory KIND FIX ITEM...: KIND is outdated (~) or unrecorded (+).
+_advisory() {
+  local kind="$1" fix="$2" sym='~' color=33 item
+  shift 2
+  (( $# )) || return 0
+  _flush
+  if [[ "$kind" == unrecorded ]]; then
+    sym='+' color=36
+    _UNRECORDED=$((_UNRECORDED+$#))
+  else
+    _OUTDATED=$((_OUTDATED+$#))
+  fi
+  if [[ $VERBOSE == 1 ]]; then
+    for item in "$@"; do printf "  \033[${color}m%s  %s\033[0m\n" "$sym" "$item"; done
+  else
+    printf "  \033[${color}m%s  %d %s\033[0m\n" "$sym" $# "$kind"
+  fi
+  [[ -z "$fix" ]] || _fix "$fix"
+  return 0
+}
 
 # Lines allowed to differ: tools that append to shell files post-install.
 _dynamic_line() {
@@ -391,6 +422,9 @@ check_symlinks() {
 }
 
 # ── doctor: brew lens ─────────────────────────────────────────────────────────
+# Missing comes from `brew bundle check --no-upgrade`, one Brewfile set at a
+# time. Without --no-upgrade, brew counts an outdated package as unsatisfied
+# and the report cannot tell "not installed" from "one release behind".
 check_brew() {
   _section "brew"
 
@@ -399,8 +433,10 @@ check_brew() {
     return 0
   fi
 
+  local -x HOMEBREW_NO_AUTO_UPDATE=1
   local brewfile_dir="$BASE/install/brew.d"
-  local any_diff=0 brewfile bfname out l
+  local any_diff=0 brewfile bfname out l name
+  local -a recorded outdated upgrade installed unrecorded
 
   # Sets the machine profile omits (install/bootstrap.zsh records the profile;
   # brew.d/profiles maps it). Those are not drift on this machine.
@@ -413,29 +449,56 @@ check_brew() {
 
   for brewfile in "$brewfile_dir"/Brewfile.*(N); do
     bfname="${brewfile:t}"
+    # Recorded in any set counts as recorded, whatever the profile installs.
+    recorded+=(${(f)"$(sed -nE 's/^(brew|cask)[[:space:]]+"([^"]+)".*/\2/p' "$brewfile")"})
     if [[ " ${omitted} " == *" ${bfname#Brewfile.} "* ]]; then
       _skip "$bfname (omitted by profile $profile)"
       continue
     fi
-    if out="$(brew bundle check --verbose --file="$brewfile" 2>&1)"; then
+    if out="$(brew bundle check --no-upgrade --verbose --file="$brewfile" 2>&1)"; then
       _ok "$bfname"
     else
-      _diff "$bfname"
+      _missing "$bfname"
       # Keep only the actionable "→ Formula/Cask X needs ..." lines; everything
       # else is Homebrew auto-update / tap chatter we don't want in the report.
       print -r -- "$out" \
         | grep '→' \
         | sed 's/^[[:space:]]*→ /     \\x1b[31m✗  /' \
         | while IFS= read -r l; do printf "%b\033[0m\n" "$l"; done || true
-      _fix "brew bundle install --file=$brewfile"
+      _fix "brew bundle install --no-upgrade --file=$brewfile"
       any_diff=1
     fi
   done
+
+  # Tap formulae are recorded and reported by full name (fastly/tap/fastly);
+  # compare on the last component.
+  recorded=(${recorded:t})
+
+  # Outdated, for recorded packages only. Lines look like
+  #   fd (10.4.2) < 10.5.2          1password-cli (2.41.1) != 2.42.0
+  while read -r name l; do
+    [[ -n "$name" ]] || continue
+    (( ${recorded[(Ie)${name:t}]} )) || continue
+    out="${${l%% *}#\(}"
+    outdated+=("${name:t} ${out%\)} → ${l##* }")
+    upgrade+=("$name")
+  done < <(brew outdated --verbose 2>/dev/null || true)
+  _advisory outdated "brew upgrade $upgrade" $outdated
+
+  # Unrecorded: installed on request (never a mere dependency), in no set.
+  installed=(${(f)"$(brew leaves --installed-on-request 2>/dev/null || true)"}
+             ${(f)"$(brew list --cask -1 2>/dev/null || true)"})
+  for name in $installed; do
+    (( ${recorded[(Ie)${name:t}]} )) || unrecorded+=("$name")
+  done
+  _advisory unrecorded "brewwr install <name>   # or: brew uninstall <name>" $unrecorded
 
   return $any_diff
 }
 
 # ── doctor: mise lens ─────────────────────────────────────────────────────────
+# Run from $HOME so the answer covers the global config and not whatever
+# project directory the shell happens to be in.
 check_mise() {
   _section "mise"
 
@@ -444,11 +507,12 @@ check_mise() {
     return 0
   fi
 
-  local missing_tools line
-  missing_tools="$(XDG_CONFIG_HOME="$HOME/Library/Application Support" \
-    MISE_DATA_DIR="$HOME/.local/share/mise" \
-    mise ls --missing 2>/dev/null | grep -v '^$' || true)"
+  local -x XDG_CONFIG_HOME="$HOME/Library/Application Support"
+  local -x MISE_DATA_DIR="$HOME/.local/share/mise"
+  local missing_tools line name requested current latest rest
+  local -a outdated
 
+  missing_tools="$(cd "$HOME" && mise ls --missing 2>/dev/null | grep -v '^$' || true)"
   if [[ -z "$missing_tools" ]]; then
     _ok "all tools installed"
   else
@@ -458,10 +522,72 @@ check_mise() {
     done <<< "$missing_tools"
     _fix "mise install"
   fi
+
+  # `latest` resolves to the newest version already on the host, so a floating
+  # pin never shows up as missing. `mise outdated` asks the registry instead:
+  #   node  latest  26.12.1  26.13.1  ~/Library/Application Support/mise/config.toml
+  while read -r name requested current latest rest; do
+    # A tool that never installed shows as [MISSING]; the missing check
+    # above already reported it.
+    [[ -n "$latest" && "$current" != (current|\[MISSING\]) ]] || continue
+    outdated+=("$name $current → $latest")
+  done < <(cd "$HOME" && mise outdated 2>/dev/null || true)
+  _advisory outdated "mise upgrade" $outdated
+  (( ${#outdated} )) || _ok "all tools current"
+
+  [[ -z "$missing_tools" ]]
+}
+
+# ── doctor: cargo lens ────────────────────────────────────────────────────────
+# install/cargo.d/crates.* records the global crates. `cargo install --list`
+# prints one header per installed crate:
+#   cship v1.8.0:                          from a registry
+#   raskin v0.1.0 (/private/tmp/raskin):   from a local path
+# A path install is a work in progress, not drift: it satisfies a recorded
+# crate and is never reported as unrecorded.
+check_cargo() {
+  _section "cargo"
+
+  if ! command -v cargo >/dev/null 2>&1; then
+    _skip "cargo not installed"
+    return 0
+  fi
+
+  local crate rest f rc=0
+  local -a recorded installed local_installs unrecorded
+
+  for f in "$BASE"/install/cargo.d/crates.*(N); do
+    while read -r crate rest || [[ -n "$crate" ]]; do
+      [[ -z "$crate" || "$crate" == \#* ]] && continue
+      recorded+=("$crate")
+    done < "$f"
+  done
+
+  while read -r crate rest; do
+    [[ "$rest" == v*: ]] || continue
+    if [[ "$rest" == *\(*\): ]]; then local_installs+=("$crate"); else installed+=("$crate"); fi
+  done < <(cargo install --list 2>/dev/null || true)
+
+  for crate in $recorded; do
+    if (( ${installed[(Ie)$crate]} || ${local_installs[(Ie)$crate]} )); then
+      _ok "$crate"
+    else
+      _missing "$crate"
+      rc=1
+    fi
+  done
+  (( rc == 0 )) || _fix "zsh install/cargo"
+
+  for crate in $installed; do
+    (( ${recorded[(Ie)$crate]} )) || unrecorded+=("$crate")
+  done
+  _advisory unrecorded "add <crate> to install/cargo.d/crates.<set>   # or: cargo uninstall <crate>" $unrecorded
+
+  return $rc
 }
 
 # dotty doctor [lens]: one lens, or every lens with a summary.
-LENSES=(clone files symlinks brew mise)
+LENSES=(clone files symlinks brew mise cargo)
 
 cmd_doctor() {
   local mode="${1:-doctor}" rc=0 lens
@@ -482,6 +608,11 @@ cmd_doctor() {
   if   (( _ISSUES == 0 )); then printf "\n\033[2m✓ No issues — system healthy.\033[0m\n"
   elif (( _ISSUES == 1 )); then printf "\n\033[33m1 issue found.\033[0m System otherwise healthy.\n"
   else                          printf "\n\033[33m%d issues found.\033[0m\n" "$_ISSUES"
+  fi
+  if (( _OUTDATED + _UNRECORDED )); then
+    printf "\033[2m%d outdated, %d unrecorded.\033[0m" "$_OUTDATED" "$_UNRECORDED"
+    [[ $VERBOSE == 1 ]] || printf "\033[2m  dotty doctor -v lists them.\033[0m"
+    print
   fi
   return $rc
 }

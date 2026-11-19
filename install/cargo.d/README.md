@@ -32,4 +32,6 @@ install/cargo --set cli    # one set
 ```
 
 The runner skips crates already present in `cargo install --list`, so re-runs
-are cheap. Rust itself is managed by mise (`install/mise`), not this runner.
+are cheap. `install/cargo --upgrade` hands them to `cargo install` again, which
+builds a newer release when one exists. `dotty doctor cargo` reports recorded
+crates that are missing and installed crates that no set records. Rust itself is managed by mise (`install/mise`), not this runner.
