@@ -23,6 +23,12 @@
 #                    print local edits ($HOME and the clone) as a patch against
 #                    the repo; --apply applies it to the dev checkout. Paths
 #                    narrow it to those files; --pick chooses them with gum
+#   check [--notify] fetch, then say what is due: commits to pull, edits to
+#                    ingest, outdated tools. --notify also posts a notification
+#   agent <install|uninstall|status>
+#                    a launchd agent that runs `check --notify` every few hours
+#   hint             one line when the last fetch shows commits to pull; for
+#                    shell startup, no network in the foreground
 #
 set -euo pipefail
 
@@ -39,7 +45,10 @@ DOTFILES_REMOTE="${DOTFILES_REMOTE:-https://github.com/indexzero/dotfiles.git}"
 DOTFILES_BRANCH="${DOTFILES_BRANCH:-main}"
 BACKUP_DIR="$HOME/.backup/dotfiles-$(date +%Y%m%d-%H%M%S)"
 DRY_RUN="${DRY_RUN:-}"
-KEEP="" FETCH="" APPLY="" PICK=""
+KEEP="" FETCH="" APPLY="" PICK="" NOTIFY=""
+AGENT_LABEL="dev.charlie.local.dotty"
+AGENT_PLIST="$HOME/Library/LaunchAgents/$AGENT_LABEL.plist"
+AGENT_INTERVAL="${DOTTY_CHECK_INTERVAL:-14400}"   # seconds between checks
 
 # What the lenses compare the host against: the installed clone once it
 # exists, and until then the repo this script runs from.
@@ -163,8 +172,59 @@ drop_edit() {
   fi
 }
 
+# Never prompts and never hangs: this also runs from launchd and from shell
+# startup, where nobody is there to answer.
 fetch_clone() {
-  run env GIT_TERMINAL_PROMPT=0 git -C "$DOTFILES_DIR" fetch -q origin "$DOTFILES_BRANCH"
+  run env GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -oBatchMode=yes -oConnectTimeout=10' \
+    git -C "$DOTFILES_DIR" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20 \
+    fetch -q origin "$DOTFILES_BRANCH"
+}
+
+# Does the machine profile omit this Brewfile set? (see brew.d/profiles)
+profile_omits() {
+  local profile_file="${XDG_CONFIG_HOME:-$HOME/Library/Application Support}/dotfiles/profile"
+  [[ -f "$profile_file" ]] || return 1
+  awk -v p="$(tr -d '[:space:]' < "$profile_file")" -v s="$1" \
+    '$1 == p { for (i = 2; i <= NF; i++) if ($i == s) found = 1 } END { exit !found }' \
+    "$DOTFILES_DIR/install/brew.d/profiles"
+}
+
+# A pull changes files; some of those files describe things that must then be
+# installed. Print the commands. A version pinned to "latest" never appears as
+# a changed path, so the outdated counts print every time.
+after_pull() {
+  local before="$1" f tool counts
+  local -a changed next
+  changed=(${(f)"$(git -C "$DOTFILES_DIR" diff --name-only "$before" HEAD)"})
+  if (( ${#changed} == 0 )); then
+    say "Already level with origin/$DOTFILES_BRANCH."
+  else
+    say "Pulled:"
+    git -C "$DOTFILES_DIR" --no-pager log --format='  %h %s' -n 10 "$before..HEAD"
+  fi
+
+  for f in $changed; do
+    case "$f" in
+      install/brew.d/Brewfile.*)
+        profile_omits "${f##*/Brewfile.}" \
+          || next+=("brew bundle install --no-upgrade --file=$DOTFILES_DIR/$f") ;;
+      settings/mise/config.toml) next+=("mise install") ;;
+      install/npm.d/*)           next+=("zsh $DOTFILES_DIR/install/npm") ;;
+      install/cargo.d/crates.*)  next+=("zsh $DOTFILES_DIR/install/cargo") ;;
+      settings/*/*)
+        tool="${${f#settings/}%%/*}"
+        [[ -x "$DOTFILES_DIR/install/$tool" ]] && next+=("zsh $DOTFILES_DIR/install/$tool") ;;
+    esac
+  done
+  next=(${(u)next})
+  if (( ${#next} )); then
+    say "Next, to bring the host in line:"
+    print -r -l -- "  \$ "${^next}
+  fi
+
+  counts="$(outdated_counts)"
+  [[ -z "$counts" ]] || say "Outdated: $counts. List them: dotty doctor -v"
+  return 0
 }
 
 # The clone tracks one branch. A clone made from another ref (the bootstrap
@@ -230,8 +290,10 @@ cmd_pull() {
       drop_edit "$f"
     fi
   done
+  local before="$(git -C "$DOTFILES_DIR" rev-parse HEAD)"
   run git -C "$DOTFILES_DIR" merge -q --ff-only "$upstream"
   cmd_link
+  [[ -n $DRY_RUN ]] || after_pull "$before"
 }
 
 # ── status ────────────────────────────────────────────────────────────────────
@@ -522,6 +584,23 @@ check_symlinks() {
 }
 
 # ── doctor: brew lens ─────────────────────────────────────────────────────────
+# Outdated packages that some Brewfile set records, as
+# "full-name<TAB>name current → latest" lines. `brew outdated --verbose` prints
+#   fd (10.4.2) < 10.5.2          1password-cli (2.41.1) != 2.42.0
+brew_outdated() {
+  local -x HOMEBREW_NO_AUTO_UPDATE=1
+  local name l cur
+  local -a recorded
+  recorded=(${(f)"$(sed -nE 's/^(brew|cask)[[:space:]]+"([^"]+)".*/\2/p' "$BASE"/install/brew.d/Brewfile.*(N))"})
+  recorded=(${recorded:t})
+  while read -r name l; do
+    [[ -n "$name" ]] || continue
+    (( ${recorded[(Ie)${name:t}]} )) || continue
+    cur="${${l%% *}#\(}"
+    printf '%s\t%s %s → %s\n' "$name" "${name:t}" "${cur%\)}" "${l##* }"
+  done < <(brew outdated --verbose 2>/dev/null || true)
+}
+
 # Missing comes from `brew bundle check --no-upgrade`, one Brewfile set at a
 # time. Without --no-upgrade, brew counts an outdated package as unsatisfied
 # and the report cannot tell "not installed" from "one release behind".
@@ -574,15 +653,10 @@ check_brew() {
   # compare on the last component.
   recorded=(${recorded:t})
 
-  # Outdated, for recorded packages only. Lines look like
-  #   fd (10.4.2) < 10.5.2          1password-cli (2.41.1) != 2.42.0
-  while read -r name l; do
-    [[ -n "$name" ]] || continue
-    (( ${recorded[(Ie)${name:t}]} )) || continue
-    out="${${l%% *}#\(}"
-    outdated+=("${name:t} ${out%\)} → ${l##* }")
+  while IFS=$'\t' read -r name l; do
     upgrade+=("$name")
-  done < <(brew outdated --verbose 2>/dev/null || true)
+    outdated+=("$l")
+  done < <(brew_outdated)
   _advisory outdated "brew upgrade $upgrade" $outdated
 
   # Unrecorded: installed on request (never a mere dependency), in no set.
@@ -597,6 +671,35 @@ check_brew() {
 }
 
 # ── doctor: mise lens ─────────────────────────────────────────────────────────
+# Outdated tools as "name current → latest" lines. `mise outdated` prints
+#   node  latest  26.12.1  26.13.1  ~/Library/Application Support/mise/config.toml
+mise_outdated() {
+  local -x XDG_CONFIG_HOME="$HOME/Library/Application Support"
+  local -x MISE_DATA_DIR="$HOME/.local/share/mise"
+  local name requested current latest rest
+  while read -r name requested current latest rest; do
+    # A tool that never installed shows as [MISSING]; the missing check
+    # in the lens already reports it.
+    [[ -n "$latest" && "$current" != (current|\[MISSING\]) ]] || continue
+    print -r -- "$name $current → $latest"
+  done < <(cd "$HOME" && mise outdated 2>/dev/null || true)
+}
+
+# "13 mise, 58 brew": what the registries say is behind. Empty when nothing is.
+outdated_counts() {
+  local n
+  local -a parts
+  if command -v mise >/dev/null 2>&1; then
+    n="$(mise_outdated | grep -c '' || true)"
+    (( n )) && parts+=("$n mise")
+  fi
+  if command -v brew >/dev/null 2>&1; then
+    n="$(brew_outdated | grep -c '' || true)"
+    (( n )) && parts+=("$n brew")
+  fi
+  print -r -- "${(j:, :)parts}"
+}
+
 # Run from $HOME so the answer covers the global config and not whatever
 # project directory the shell happens to be in.
 check_mise() {
@@ -609,7 +712,7 @@ check_mise() {
 
   local -x XDG_CONFIG_HOME="$HOME/Library/Application Support"
   local -x MISE_DATA_DIR="$HOME/.local/share/mise"
-  local missing_tools line name requested current latest rest
+  local missing_tools line
   local -a outdated
 
   missing_tools="$(cd "$HOME" && mise ls --missing 2>/dev/null | grep -v '^$' || true)"
@@ -626,12 +729,7 @@ check_mise() {
   # `latest` resolves to the newest version already on the host, so a floating
   # pin never shows up as missing. `mise outdated` asks the registry instead:
   #   node  latest  26.12.1  26.13.1  ~/Library/Application Support/mise/config.toml
-  while read -r name requested current latest rest; do
-    # A tool that never installed shows as [MISSING]; the missing check
-    # above already reported it.
-    [[ -n "$latest" && "$current" != (current|\[MISSING\]) ]] || continue
-    outdated+=("$name $current → $latest")
-  done < <(cd "$HOME" && mise outdated 2>/dev/null || true)
+  outdated=(${(f)"$(mise_outdated)"})
   _advisory outdated "mise upgrade" $outdated
   (( ${#outdated} )) || _ok "all tools current"
 
@@ -805,6 +903,140 @@ cmd_ingest() {
   fi
 }
 
+# ── check ─────────────────────────────────────────────────────────────────────
+# Post one notification, and the same one at most once a day.
+notify() {
+  local msg="$1" stamp="$HOME/.local/state/dotty/notified" today="$(date +%F)"
+  [[ -r "$stamp" && "$(<"$stamp")" == "$today $msg" ]] && return 0
+  mkdir -p "${stamp:h}"
+  print -r -- "$today $msg" >| "$stamp"
+  command -v osascript >/dev/null 2>&1 || return 0
+  osascript -e 'on run argv' \
+            -e 'display notification (item 1 of argv) with title "dotty"' \
+            -e 'end run' -- "$msg" >/dev/null 2>&1 || true
+}
+
+# dotty check [--notify]: what is due on this host. It reports and never
+# applies. The first line names the clone's state:
+#   current    level with origin, no edits
+#   behind     origin has commits to pull
+#   dirty      the clone has edits that main lacks
+#   diverged   the clone has commits that origin lacks
+cmd_check() {
+  need_clone
+  local upstream="origin/$DOTFILES_BRANCH" behind f counts
+  local -a state due blocked
+
+  fetch_clone 2>/dev/null || warn "could not reach origin; reading the last fetch"
+  need_upstream
+
+  if ! git -C "$DOTFILES_DIR" merge-base --is-ancestor HEAD "$upstream"; then
+    state+=(diverged)
+    due+=("clone has commits origin lacks → dotty status")
+  else
+    behind="$(git -C "$DOTFILES_DIR" rev-list --count "HEAD..$upstream")"
+    if (( behind )); then
+      state+=(behind)
+      due+=("$behind new on $DOTFILES_BRANCH, latest: $(git -C "$DOTFILES_DIR" log -1 --format=%s "$upstream") → dotty pull")
+    fi
+  fi
+
+  for f in ${(f)"$(clone_edits)"}; do
+    edit_settled "$f" || blocked+=("$f")
+  done
+  if (( ${#blocked} )); then
+    state+=(dirty)
+    due+=("${#blocked} local edit(s) in the clone → dotty ingest")
+  fi
+
+  counts="$(outdated_counts)"
+  [[ -z "$counts" ]] || due+=("outdated: $counts → dotty doctor -v")
+
+  say "${(j:, :)state:-current}"
+  (( ${#due} )) || return 0
+  print -r -l -- "  "${^due}
+  [[ -z $NOTIFY ]] || notify "${(j:; :)due}"
+}
+
+# ── agent ─────────────────────────────────────────────────────────────────────
+# launchd runs `dotty check --notify` from the clone every AGENT_INTERVAL
+# seconds and once at login. It tells; it never pulls.
+cmd_agent() {
+  local domain="gui/$UID" log="$HOME/Library/Logs/dotty.log"
+  case "${1:-status}" in
+    install)
+      need_clone
+      [[ -n $DRY_RUN ]] && { say "(dry-run) write $AGENT_PLIST and load it"; return 0; }
+      # A notification needs a window session. Over SSH on a machine where
+      # this user is not logged in at the console, there is none.
+      launchctl print "$domain" >/dev/null 2>&1 \
+        || die "no login session for $USER ($domain); log in at the console, then run this again"
+      mkdir -p "${AGENT_PLIST:h}" "${log:h}"
+      cat >| "$AGENT_PLIST" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$AGENT_LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>$DOTFILES_DIR/scripts/dotty</string>
+    <string>check</string>
+    <string>--notify</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:$HOME/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StartInterval</key><integer>$AGENT_INTERVAL</integer>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>$log</string>
+  <key>StandardErrorPath</key><string>$log</string>
+</dict>
+</plist>
+PLIST
+      launchctl bootout "$domain/$AGENT_LABEL" 2>/dev/null || true
+      launchctl bootstrap "$domain" "$AGENT_PLIST"
+      say "Loaded $AGENT_LABEL: dotty check --notify every $(( AGENT_INTERVAL / 60 )) minutes. Log: $log"
+      ;;
+    uninstall)
+      [[ -n $DRY_RUN ]] && { say "(dry-run) unload and remove $AGENT_PLIST"; return 0; }
+      launchctl bootout "$domain/$AGENT_LABEL" 2>/dev/null || true
+      rm -f "$AGENT_PLIST"
+      say "Removed $AGENT_LABEL"
+      ;;
+    status)
+      if launchctl print "$domain/$AGENT_LABEL" >/dev/null 2>&1; then
+        say "$AGENT_LABEL is loaded"
+        launchctl print "$domain/$AGENT_LABEL" | grep -E '^[[:space:]]*(state|runs|last exit code|run interval) =' || true
+      else
+        say "$AGENT_LABEL is not loaded (dotty agent install)"
+      fi
+      ;;
+    *) usage; exit 1 ;;
+  esac
+}
+
+# ── hint ──────────────────────────────────────────────────────────────────────
+# For shell startup. The foreground reads refs and nothing else. When the last
+# fetch is older than six hours, a detached fetch refreshes it for the next
+# shell, so a machine without the agent still finds out.
+cmd_hint() {
+  [[ -d "$DOTFILES_DIR/.git" ]] || return 0
+  local n stamp="$DOTFILES_DIR/.git/FETCH_HEAD"
+  n="$(git -C "$DOTFILES_DIR" rev-list --count "HEAD..origin/$DOTFILES_BRANCH" 2>/dev/null)" || return 0
+  (( n )) && print -P "%F{yellow}dotty:%f $n commit(s) on $DOTFILES_BRANCH to pull: dotty pull"
+  zmodload -F zsh/stat b:zstat
+  zmodload zsh/datetime
+  if [[ ! -e "$stamp" ]] || (( EPOCHSECONDS - $(zstat +mtime "$stamp") > 21600 )); then
+    fetch_clone </dev/null >/dev/null 2>&1 &!
+  fi
+  return 0
+}
+
 # ── dispatch ──────────────────────────────────────────────────────────────────
 usage() { sed -n '/^# Usage:/,/^#$/p' "$SELF" | sed 's/^# \{0,1\}//' >&2; }
 
@@ -819,13 +1051,14 @@ for arg in "$@"; do
     --fetch)      FETCH=1 ;;
     --apply)      APPLY=1 ;;
     --pick)       PICK=1 ;;
+    --notify)     NOTIFY=1 ;;
     -*)           usage; exit 1 ;;
     *) if [[ -z $CMD ]]; then CMD="$arg"; else ARGS+=("$arg"); fi ;;
   esac
 done
 
-# Only doctor and ingest take an argument.
-[[ "$CMD" == (doctor|ingest) ]] || (( ${#ARGS} == 0 )) || { usage; exit 1; }
+# Only doctor, ingest and agent take an argument.
+[[ "$CMD" == (doctor|ingest|agent) ]] || (( ${#ARGS} == 0 )) || { usage; exit 1; }
 
 case "$CMD" in
   install) cmd_clone; cmd_link ;;
@@ -835,5 +1068,8 @@ case "$CMD" in
   status)  cmd_status ;;
   doctor)  (( ${#ARGS} <= 1 )) || { usage; exit 1; }; cmd_doctor "${ARGS[1]:-}" ;;
   ingest)  cmd_ingest "${ARGS[@]}" ;;
+  check)   cmd_check ;;
+  agent)   (( ${#ARGS} <= 1 )) || { usage; exit 1; }; cmd_agent "${ARGS[1]:-}" ;;
+  hint)    cmd_hint ;;
   *)       usage; exit 1 ;;
 esac
