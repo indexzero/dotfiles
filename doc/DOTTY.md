@@ -44,13 +44,69 @@ holds `main`, so a half-finished edit never reaches your shell.
 ```
 1. edit      dev checkout          vim dotfiles/.aliases
 2. merge     dev checkout → main   a PR, or a dated release branch
-3. pull      main → clone          dotty pull
-4. live      clone → $HOME         nothing to do: the links already point there
-5. confirm                         dotty status   →  ok
+3. notice    main → you            a notification, or one line in a new shell
+4. pull      main → clone          dotty pull
+5. live      clone → $HOME         nothing to do: the links already point there
+6. converge  clone → host          run the commands that pull printed
+7. confirm                         dotty status   →  ok
 ```
 
-Step 4 is the point of the design. A link is not a copy, so there is no
-"apply" step that can be forgotten or half-run.
+Step 5 is the point of the design. A link is not a copy, so there is no
+"apply" step that can be forgotten or half-run. Steps 3 and 6 cover the two
+things a link cannot do: tell you a change exists, and install what a changed
+file describes.
+
+## Finding out a pull is due
+
+A merged fix helps nobody while it waits on GitHub. Three things watch for
+it, from loudest to quietest.
+
+```
+  dotty agent install      launchd runs `dotty check --notify` every 4 hours
+  dotty hint               ~/.zshrc prints one line when main is ahead
+  dotty check              ask now
+```
+
+`dotty check` fetches, then names the clone's state and lists what is due:
+
+```
+behind, dirty
+  3 new on main, latest: Release: 2026.11.01 → dotty pull
+  1 local edit(s) in the clone → dotty ingest
+  outdated: 13 mise, 58 brew → dotty doctor -v
+```
+
+| State | Meaning |
+|:------|:--------|
+| `current` | level with origin, no edits |
+| `behind` | origin has commits to pull |
+| `dirty` | the clone has edits that `main` lacks |
+| `diverged` | the clone has commits that origin lacks |
+
+The agent only tells. It never pulls, and it posts the same message at most
+once a day. Fetches never prompt for credentials and give up on a stalled
+connection. `dotty hint` reads the last fetch and returns in about 20 ms.
+When that fetch is over six hours old it starts a new one in the background,
+so a machine without the agent still hears about a release by its next shell.
+
+## After a pull
+
+Some files describe things that must be installed. A pull that changes one
+prints the command that acts on it, and runs none of them.
+
+```
+  changed in the pull                 printed
+  ────────────────────────────────    ──────────────────────────────────────────
+  install/brew.d/Brewfile.<set>       brew bundle install --no-upgrade --file=…
+  settings/mise/config.toml           mise install
+  settings/<tool>/…                   zsh install/<tool>
+  install/npm.d/…                     zsh install/npm
+  install/cargo.d/crates.<set>        zsh install/cargo
+```
+
+A Brewfile set that the machine profile omits prints nothing. The outdated
+counts print after every pull, changed paths or not, because a version
+pinned to `latest` never shows up as a changed path.
 
 ## When something writes the wrong way
 
@@ -109,6 +165,10 @@ dotty status [--fetch] the clone, its links, and what is in flight
 dotty doctor [lens]    where does the host differ, and what fixes it?
 dotty ingest [--apply] [--pick] [path...]
                        carry local edits back to the dev checkout
+dotty check [--notify] fetch, then say what is due
+dotty agent <install|uninstall|status>
+                       the launchd agent that runs check --notify
+dotty hint             one line at shell startup when main is ahead
 ```
 
 `dotty status` also shows both ends of the loop, so nothing waits unseen:
@@ -224,3 +284,4 @@ repoints the links. Run `dotty -n install` first to read the plan.
 | `DOTFILES_HOME` | `~/Git/indexzero/dotfiles` | the dev checkout |
 | `DOTFILES_REMOTE` | this repository on GitHub | where `clone` clones from |
 | `DOTFILES_BRANCH` | `main` | the branch the clone tracks |
+| `DOTTY_CHECK_INTERVAL` | `14400` | seconds between agent checks, read by `agent install` |
