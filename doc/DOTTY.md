@@ -97,8 +97,9 @@ dotty doctor
 ├── clone      on main, level with origin, no local edits, no stash
 ├── files      every dotfiles/ entry is linked, or matches line for line
 ├── symlinks   every settings/ link points into the clone
-├── brew       every Brewfile set the profile includes is satisfied
-└── mise       every tool in settings/mise/config.toml is installed
+├── brew       every Brewfile set the profile includes is installed
+├── mise       every tool in settings/mise/config.toml is installed
+└── cargo      every crate in install/cargo.d/crates.* is installed
 ```
 
 It prints only problems, and each problem comes with its fix:
@@ -107,12 +108,54 @@ It prints only problems, and each problem comes with its fix:
 ── clone
   ✗  no installed clone at /Users/you/.local/share/dotfiles
      $  dotty install
-
-  ✓ matches     ~ differs     ✗ missing     - skipped     $ run this
 ```
 
 `dotty doctor -v` lists the matches too. `dotty doctor brew` runs one lens.
-The exit status is nonzero when any lens found a problem.
+
+### Three ways to drift
+
+The package lenses (brew, mise, cargo) compare two lists: what the
+repository records and what the host has. Two lists can disagree in three
+ways, and each way has one symbol and one fix.
+
+```
+                 recorded   installed
+  ✗ missing         yes        no        install it       fails the report
+  ~ outdated        yes        old       upgrade it       advisory
+  + unrecorded      no         yes       record it        advisory
+```
+
+Missing is a fault: the repository promises a tool the host lacks. The exit
+status is nonzero. Outdated and unrecorded are advisories. Each lens folds
+them into one count line, and `-v` unfolds it.
+
+```
+── mise
+  ~  13 outdated
+     $  mise upgrade
+── cargo
+  ✗  remarkable-mcp
+     $  zsh install/cargo
+  +  3 unrecorded
+     $  add <crate> to install/cargo.d/crates.<set>   # or: cargo uninstall <crate>
+```
+
+### Why outdated needs its own check
+
+`settings/mise/config.toml` says `rust = "latest"`. mise reads `latest` as
+"the newest version already on this host", so the pin is satisfied forever
+and the file never changes. Git has nothing to show, and nothing is missing.
+
+```
+  config.toml     rust = "latest"      unchanged since the day it was written
+  host            rust 1.96.0          four releases behind
+  mise ls --missing                    (nothing)
+  mise outdated                        rust 1.96.0 → 1.100.0
+```
+
+Only a question to the registry reveals the gap. The mise and brew lenses ask
+it. The same holds for crates: `install/cargo` skips what is installed, so
+`install/cargo --upgrade` is the way to move them.
 
 ## A host that never moved in
 
