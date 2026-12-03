@@ -25,19 +25,24 @@ self_path() {
   printf '%s\n' "$s"
 }
 
+# Where the edit and its commit go: the dev checkout, never the installed
+# clone. On PATH this script runs from ~/.scripts, which links into the clone,
+# so its own repo is the fallback and $DOTFILES_HOME is the first answer.
+# Returns 2 when the only repo it can find is the clone.
 resolve_dotfiles_home() {
-  local script_dir candidate
-  script_dir="$(cd "$(dirname "$(self_path)")" && pwd)"
-  if candidate="$(git -C "$script_dir" rev-parse --show-toplevel 2>/dev/null)" \
-      && [ -d "$candidate/install/brew.d" ]; then
-    printf '%s\n' "$candidate"
-    return 0
-  fi
+  local script_dir candidate="" clone
+  clone="${DOTFILES_DIR:-$HOME/.local/share/dotfiles}"
   if [ -n "${DOTFILES_HOME:-}" ] && [ -d "$DOTFILES_HOME/install/brew.d" ]; then
-    printf '%s\n' "$DOTFILES_HOME"
-    return 0
+    candidate="$DOTFILES_HOME"
+  else
+    script_dir="$(cd "$(dirname "$(self_path)")" && pwd)"
+    candidate="$(git -C "$script_dir" rev-parse --show-toplevel 2>/dev/null)" || candidate=""
+    [ -n "$candidate" ] && [ -d "$candidate/install/brew.d" ] || return 1
   fi
-  return 1
+  if [ -d "$clone" ] && [ "$(cd "$candidate" && pwd -P)" = "$(cd "$clone" && pwd -P)" ]; then
+    return 2
+  fi
+  printf '%s\n' "$candidate"
 }
 
 # ---------- helpers ----------
@@ -597,7 +602,11 @@ main() {
   require gum 'brew install gum'
   require jq  'brew install jq'
 
-  DOTFILES_HOME="$(resolve_dotfiles_home)" \
+  local rc=0
+  DOTFILES_HOME="$(resolve_dotfiles_home)" || rc=$?
+  [ "$rc" -ne 2 ] \
+    || { EXIT=1 die 'refusing to write to the installed clone; set DOTFILES_HOME to the dev checkout'; }
+  [ "$rc" -eq 0 ] \
     || { EXIT=1 die 'could not locate dotfiles repo; set DOTFILES_HOME'; }
   export DOTFILES_HOME
 
