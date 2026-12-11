@@ -69,6 +69,7 @@ The pieces, for running one at a time:
 | `./install/hammerspoon` | [Hammerspoon] automation |
 | `./install/atuin` | [Atuin] shell history |
 | `./install/vale` | [Vale] prose linting with [vale-llm-slop] styles |
+| `./install/ssh` | [SSH] config, GitHub over 443 with port 22 fallbacks |
 
 ### Updating
 
@@ -165,6 +166,7 @@ The code is available under the [MIT license][license].
 [Hammerspoon]: https://www.hammerspoon.org
 [Atuin]: https://atuin.sh
 [Vale]: https://vale.sh
+[SSH]: https://man.openbsd.org/ssh_config
 [vale-llm-slop]: https://github.com/Syntaf/vale-llm-slop
 [Nix]: https://nixos.org/
 [devenv]: https://devenv.sh/machines/

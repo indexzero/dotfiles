@@ -251,6 +251,7 @@ check_symlinks() {
   _check_link "mise"      "$DOTFILES/settings/mise"                 "$HOME/Library/Application Support/mise"
   _check_link "starship"  "$DOTFILES/settings/starship"             "$HOME/Library/Application Support/starship"
   _check_link "worktrunk" "$DOTFILES/settings/worktrunk/config.toml" "${XDG_CONFIG_HOME:-$HOME/.config}/worktrunk/config.toml" "install/worktrunk"
+  _check_link "ssh"       "$DOTFILES/settings/ssh/config"           "$HOME/.ssh/config"
 }
 
 # ── Brew lens ─────────────────────────────────────────────────────────────────
