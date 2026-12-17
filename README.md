@@ -80,7 +80,11 @@ after they merge to `main`:
 dotty pull     # fast-forward the clone to origin/main, then relink
 dotty status   # branch, local edits, and link health
 dotty doctor   # where the host differs from the repo, with the fix for each
+dotty check    # fetch, then say what is due: commits, edits, outdated tools
 ```
+
+`dotty agent install` loads a launchd agent that runs `dotty check --notify`
+every four hours. It notifies and never pulls.
 
 The clone refuses commits and has no push URL. Anything that writes
 through a symlink still edits the clone, for example an installer that

@@ -179,6 +179,10 @@ eval "$(mise activate zsh)"
 
 if command -v wt >/dev/null 2>&1; then eval "$(command wt config shell init zsh)"; fi
 
+# One line when main has commits this machine has not pulled. It reads the
+# last fetch, so it costs no network here; see doc/DOTTY.md.
+[[ -x "$HOME/.scripts/dotty" ]] && "$HOME/.scripts/dotty" hint
+
 # Starship
 export STARSHIP_CONFIG="$HOME/Library/Application Support/starship/starship.toml"
 
