@@ -70,17 +70,59 @@ the machine by accident. `dotty ingest` is the only road back: the edit
 becomes a normal change in the dev checkout and rejoins the loop at step 2.
 After it merges, `dotty pull` returns the clone to clean.
 
+`dotty ingest dotfiles/.zshrc` carries one file. `dotty ingest --pick` offers
+a checklist. The result lands unstaged, so `git add -p` in the dev checkout
+picks the hunks.
+
+### Pull never hides an edit
+
+`dotty pull` used to stash local edits and re-apply them. A stash that failed
+to re-apply stayed in the stash, out of sight. Now there is no stash. Pull
+looks at each edit and asks one question: does `main` already have this?
+
+```
+  the edit in the clone is…              dotty pull        dotty pull --keep
+  ───────────────────────────────────    ──────────────    ─────────────────
+  on main already (ingested, merged)     drops it, pulls   drops it, pulls
+  not on main, file quiet upstream       stops             pulls around it
+  not on main, file changed upstream     stops             stops
+```
+
+A pull that stops changes nothing and exits with status 3. It names the
+files and the three ways forward: ingest them, keep them, or discard them.
+
+### Writers go to the dev checkout
+
+`brewwr` and `npmwr` edit a Brewfile or a globals file and commit the change.
+They run from `~/.scripts`, which is inside the clone. Each one therefore
+writes to `$DOTFILES_HOME` and refuses to run when the only repository it can
+find is the clone.
+
 ## Commands
 
 ```
 dotty install          clone, then link                     a new machine
 dotty clone            clone main, add the guard hooks
 dotty link             point $HOME at the clone
-dotty pull             fast-forward the clone, then relink  after a merge
-dotty status           is the clone clean and every link sound?
+dotty pull [--keep]    fast-forward the clone, then relink  after a merge
+dotty status [--fetch] the clone, its links, and what is in flight
 dotty doctor [lens]    where does the host differ, and what fixes it?
-dotty ingest [--apply] carry local edits back to the dev checkout
+dotty ingest [--apply] [--pick] [path...]
+                       carry local edits back to the dev checkout
 ```
+
+`dotty status` also shows both ends of the loop, so nothing waits unseen:
+
+```
+clone   /Users/you/.local/share/dotfiles
+branch  main @ 730618d
+pull    2 commit(s) on origin/main to pull (fetched 3 hours ago): dotty pull
+dev     /Users/you/Git/indexzero/dotfiles on fix/prompt: 4 commit(s) not on main, 1 uncommitted file(s)
+ok
+```
+
+The `pull` line reads the last fetch, so `status` works offline.
+`dotty status --fetch` asks GitHub first.
 
 `-n` shows what `install`, `clone`, `link`, or `pull` would do. `dotfiles` and
 `hostdiff` are the old names. Each still runs, prints its new name, and

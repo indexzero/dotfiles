@@ -93,6 +93,8 @@ dotty ingest --apply   # apply that patch to $DOTFILES_HOME for review
 ```
 
 Once the change merges to `main`, `dotty pull` returns the clone to clean.
+Until then `dotty pull` stops and names the edits, so none is lost in a
+stash; `dotty pull --keep` pulls around them.
 [doc/DOTTY.md](doc/DOTTY.md) draws the whole loop. `dotfiles` and `hostdiff`
 still run; each prints its new name and hands over to `dotty`.
 

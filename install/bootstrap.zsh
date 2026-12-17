@@ -195,7 +195,13 @@ bootstrap_main() {
     zsh "$DOTFILES_HOME/scripts/dotty" install
     # On a re-run the clone already exists; fast-forward it so fixes pushed
     # to DOTFILES_REF reach the clone, not just the checkout.
-    zsh "$DOTFILES_HOME/scripts/dotty" pull
+    # --keep: a re-run meets edits the first run made in the clone (the
+    # generated devenv.lock, installer appends). Pull around them; status 3
+    # means git would not, and nothing was lost.
+    zsh "$DOTFILES_HOME/scripts/dotty" pull --keep || {
+      (( $? == 3 )) || die "dotty pull failed"
+      warn "the clone was not updated; see 'dotty status' after this run"
+    }
     [[ -L "$HOME/.zshrc" ]] || die "dotty install did not link ~/.zshrc"
     # Record the profile once; install/brew and dotty doctor read it from here on.
     mkdir -p "$XDG_CONFIG_HOME/dotfiles"

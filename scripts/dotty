@@ -12,13 +12,17 @@
 #   install          clone (if needed) + link
 #   clone            clone main into $DOTFILES_DIR and install guard hooks
 #   link             symlink dotfiles/*, scripts and fns into $HOME
-#   pull             fast-forward main (autostash local edits), then relink
-#   status           branch, dirty files and link health of the clone
+#   pull [--keep]    fast-forward main, then relink. Stops when the clone has
+#                    edits main lacks; --keep pulls around them where git can
+#   status [--fetch] the clone (branch, edits, links) and what is in flight:
+#                    commits to pull, and dev checkout work not yet on main
 #   doctor [lens]    problems-only report of host against repo; -v lists matches
 #                    lens: clone, files, symlinks, brew, mise, cargo, or all
 #                    (all is every lens, verbose)
-#   ingest [--apply] print local edits ($HOME and the clone) as a patch against
-#                    the repo; --apply applies it to the dev checkout
+#   ingest [--apply] [--pick] [path...]
+#                    print local edits ($HOME and the clone) as a patch against
+#                    the repo; --apply applies it to the dev checkout. Paths
+#                    narrow it to those files; --pick chooses them with gum
 #
 set -euo pipefail
 
@@ -35,6 +39,7 @@ DOTFILES_REMOTE="${DOTFILES_REMOTE:-https://github.com/indexzero/dotfiles.git}"
 DOTFILES_BRANCH="${DOTFILES_BRANCH:-main}"
 BACKUP_DIR="$HOME/.backup/dotfiles-$(date +%Y%m%d-%H%M%S)"
 DRY_RUN="${DRY_RUN:-}"
+KEEP="" FETCH="" APPLY="" PICK=""
 
 # What the lenses compare the host against: the installed clone once it
 # exists, and until then the repo this script runs from.
@@ -127,55 +132,149 @@ cmd_link() {
 }
 
 # ── pull ──────────────────────────────────────────────────────────────────────
+# The clone's local edits, one path per line: tracked changes against HEAD
+# (staged or not), then untracked files.
+clone_edits() {
+  git -C "$DOTFILES_DIR" diff --name-only HEAD
+  git -C "$DOTFILES_DIR" ls-files --others --exclude-standard
+}
+
+# An edit is settled when origin already holds exactly what the clone holds.
+# That is how an ingest ends: the edit went to the dev checkout, merged, and
+# now comes back down as an ordinary commit.
+edit_settled() {
+  local f="$1" upstream="origin/$DOTFILES_BRANCH"
+  if [[ -e "$DOTFILES_DIR/$f" ]]; then
+    git -C "$DOTFILES_DIR" cat-file -e "$upstream:$f" 2>/dev/null \
+      && cmp -s "$DOTFILES_DIR/$f" <(git -C "$DOTFILES_DIR" show "$upstream:$f")
+  else
+    ! git -C "$DOTFILES_DIR" cat-file -e "$upstream:$f" 2>/dev/null
+  fi
+}
+
+# Return a settled edit to HEAD so the fast-forward can replace it.
+drop_edit() {
+  local f="$1"
+  if git -C "$DOTFILES_DIR" cat-file -e "HEAD:$f" 2>/dev/null; then
+    git -C "$DOTFILES_DIR" checkout -q HEAD -- "$f"
+  else
+    git -C "$DOTFILES_DIR" rm -q --cached --ignore-unmatch -- "$f" 2>/dev/null || true
+    rm -f "$DOTFILES_DIR/$f"
+  fi
+}
+
+fetch_clone() {
+  run env GIT_TERMINAL_PROMPT=0 git -C "$DOTFILES_DIR" fetch -q origin "$DOTFILES_BRANCH"
+}
+
+# The clone tracks one branch. A clone made from another ref (the bootstrap
+# with DOTFILES_REF=<branch>) has no origin/main to compare with; say that,
+# and not whatever git says about a missing ref.
+has_upstream() {
+  git -C "$DOTFILES_DIR" rev-parse -q --verify "origin/$DOTFILES_BRANCH" >/dev/null 2>&1
+}
+
+need_upstream() {
+  has_upstream && return 0
+  local tracked="$(git -C "$DOTFILES_DIR" symbolic-ref --short -q HEAD || echo '(detached)')"
+  die "the clone has no origin/$DOTFILES_BRANCH; it tracks $tracked. Run with DOTFILES_BRANCH=$tracked, or clone again from $DOTFILES_BRANCH"
+}
+
+# Exit status 3 means "not pulled, nothing changed": the clone has edits that
+# main lacks. They are never stashed. A stash is where edits went to be
+# forgotten. Every check runs before the first change, so a refused pull
+# leaves the clone exactly as it found it.
 cmd_pull() {
   need_clone
-  if [[ -n "$(git -C "$DOTFILES_DIR" status --porcelain)" ]]; then
-    warn "local edits in the clone are stashed and re-applied around the pull:"
-    git -C "$DOTFILES_DIR" status --short >&2
-    warn "carry them to $DOTFILES_HOME with 'dotty ingest'"
-  fi
-  # Tracked edits ride a stash. Untracked files move aside instead: a
-  # fast-forward that adds the same path (the usual result of an ingest)
-  # would otherwise refuse to run, or the stash pop would refuse to restore.
-  local stashed="" aside="" f
-  local -a untracked
-  if [[ -z $DRY_RUN ]]; then
-    untracked=("${(@0)$(git -C "$DOTFILES_DIR" ls-files --others --exclude-standard -z)}")
-    untracked=(${untracked:#})
-    if (( ${#untracked} )); then
-      aside="$(mktemp -d "${TMPDIR:-/tmp}/dotty-pull.XXXXXX")"
-      for f in $untracked; do
-        mkdir -p "$aside/${f:h}" && mv "$DOTFILES_DIR/$f" "$aside/$f"
-      done
-    fi
-    if ! git -C "$DOTFILES_DIR" diff --quiet HEAD; then
-      git -C "$DOTFILES_DIR" stash push -q -m "dotty pull $(date +%F)"
-      stashed=1
-    fi
+  local f upstream="origin/$DOTFILES_BRANCH"
+  local -a edits settled blocked incoming overlap
+  fetch_clone
+  need_upstream
+
+  edits=(${(f)"$(clone_edits)"})
+  for f in $edits; do
+    if edit_settled "$f"; then settled+=("$f"); else blocked+=("$f"); fi
+  done
+
+  if ! git -C "$DOTFILES_DIR" merge-base --is-ancestor HEAD "$upstream"; then
+    warn "not pulled: the clone has commits that $upstream lacks"
+    warn "inspect: git -C \"$DOTFILES_DIR\" log $upstream..HEAD"
+    return 3
   fi
 
-  run git -C "$DOTFILES_DIR" pull -q --ff-only origin "$DOTFILES_BRANCH"
-
-  if [[ -n $stashed ]] && ! git -C "$DOTFILES_DIR" stash pop -q 2>/dev/null; then
-    git -C "$DOTFILES_DIR" checkout -q -- . 2>/dev/null || true
-    warn "local edits did not re-apply cleanly; they are kept in the clone's stash"
-    warn "inspect: git -C \"$DOTFILES_DIR\" stash show -p"
-    warn "if already ingested: git -C \"$DOTFILES_DIR\" stash drop"
+  if (( ${#blocked} )) && [[ -z $KEEP ]]; then
+    warn "not pulled: the clone has edits that are not on $DOTFILES_BRANCH:"
+    print -u2 -r -l -- "  "${^blocked}
+    warn "carry them to the dev checkout:  dotty ingest --apply"
+    warn "or pull around them:             dotty pull --keep"
+    warn "or discard one:                  git -C \"$DOTFILES_DIR\" checkout -- <file>"
+    return 3
   fi
-  for f in $untracked; do
-    if [[ ! -e "$DOTFILES_DIR/$f" ]]; then
-      mv "$aside/$f" "$DOTFILES_DIR/$f"
-    elif cmp -s "$aside/$f" "$DOTFILES_DIR/$f"; then
-      rm -f "$aside/$f"
+
+  # --keep leaves the edits in place, which works until an incoming commit
+  # touches the same file.
+  incoming=(${(f)"$(git -C "$DOTFILES_DIR" diff --name-only HEAD "$upstream")"})
+  overlap=(${blocked:*incoming})
+  if (( ${#overlap} )); then
+    warn "not pulled: $upstream changes files that also have local edits:"
+    print -u2 -r -l -- "  "${^overlap}
+    warn "carry them to the dev checkout:  dotty ingest --apply ${overlap[1]}"
+    warn "or discard one:                  git -C \"$DOTFILES_DIR\" checkout -- <file>"
+    return 3
+  fi
+
+  for f in $settled; do
+    if [[ -n $DRY_RUN ]]; then
+      say "(dry-run) drop the local edit to $f: $DOTFILES_BRANCH already has it"
     else
-      warn "upstream now has a different $f; your copy is at $aside/$f"
+      drop_edit "$f"
     fi
   done
-  [[ -n $aside ]] && find "$aside" -depth -type d -empty -delete
+  run git -C "$DOTFILES_DIR" merge -q --ff-only "$upstream"
   cmd_link
 }
 
 # ── status ────────────────────────────────────────────────────────────────────
+# How long ago the clone last heard from origin, in words.
+fetched_ago() {
+  local stamp="$DOTFILES_DIR/.git/FETCH_HEAD" age
+  [[ -e "$stamp" ]] || { print -r -- "not fetched since the clone was made"; return; }
+  zmodload -F zsh/stat b:zstat
+  zmodload zsh/datetime
+  age=$(( EPOCHSECONDS - $(zstat +mtime "$stamp") ))
+  if   (( age < 120 ));    then print -r -- "fetched just now"
+  elif (( age < 7200 ));   then print -r -- "fetched $(( age / 60 )) minutes ago"
+  elif (( age < 172800 )); then print -r -- "fetched $(( age / 3600 )) hours ago"
+  else                          print -r -- "fetched $(( age / 86400 )) days ago"
+  fi
+}
+
+# What is on its way to this host, as information and not as a fault:
+#   pull   commits on origin/main the clone does not have yet
+#   dev    work in the dev checkout that main does not have yet
+# Both read the last fetch, so status stays offline unless --fetch asks.
+in_flight() {
+  local behind dbranch dahead ddirty
+  [[ -n $FETCH ]] && fetch_clone
+  behind="$(git -C "$DOTFILES_DIR" rev-list --count "HEAD..origin/$DOTFILES_BRANCH" 2>/dev/null || echo 0)"
+  if ! has_upstream; then
+    say "pull    the clone has no origin/$DOTFILES_BRANCH to compare with"
+  elif (( behind )); then
+    say "pull    $behind commit(s) on origin/$DOTFILES_BRANCH to pull ($(fetched_ago)): dotty pull"
+  else
+    say "pull    level with origin/$DOTFILES_BRANCH ($(fetched_ago))"
+  fi
+
+  if [[ ! -e "$DOTFILES_HOME/.git" ]]; then
+    say "dev     no checkout at $DOTFILES_HOME"
+    return 0
+  fi
+  dbranch="$(git -C "$DOTFILES_HOME" symbolic-ref --short -q HEAD || echo '(detached)')"
+  dahead="$(git -C "$DOTFILES_HOME" rev-list --count "origin/$DOTFILES_BRANCH..HEAD" 2>/dev/null || echo '?')"
+  ddirty="$(git -C "$DOTFILES_HOME" status --porcelain | grep -c '' || true)"
+  say "dev     $DOTFILES_HOME on $dbranch: $dahead commit(s) not on $DOTFILES_BRANCH, $ddirty uncommitted file(s)"
+}
+
 cmd_status() {
   need_clone
   local rc=0 branch ahead src dst
@@ -185,6 +284,7 @@ cmd_status() {
   [[ "$branch" == "$DOTFILES_BRANCH" ]] || { warn "clone is not on $DOTFILES_BRANCH"; rc=1; }
   ahead="$(git -C "$DOTFILES_DIR" rev-list --count "origin/$DOTFILES_BRANCH..HEAD" 2>/dev/null || echo 0)"
   (( ahead == 0 )) || { warn "clone has $ahead local commit(s) not on origin/$DOTFILES_BRANCH"; rc=1; }
+  in_flight
   if [[ -n "$(git -C "$DOTFILES_DIR" status --porcelain)" ]]; then
     warn "clone has local edits (dotty ingest):"
     git -C "$DOTFILES_DIR" status --short >&2
@@ -376,7 +476,7 @@ check_clone() {
   fi
 
   if [[ -n "$(git -C "$DOTFILES_DIR" stash list)" ]]; then
-    _diff "stashed edits left by an earlier 'dotty pull'"
+    _diff "stashed edits left by an older 'dotfiles pull'"
     _fix "git -C \"$DOTFILES_DIR\" stash show -p --include-untracked"
     rc=1
   fi
@@ -618,49 +718,82 @@ cmd_doctor() {
 }
 
 # ── ingest ────────────────────────────────────────────────────────────────────
-# Emit one patch, relative to the repo root, covering:
-#   1. tracked and untracked edits inside the installed clone
-#   2. real files in $HOME that shadow a dotfiles/ entry (pre-symlink copies,
-#      or links some tool replaced with a file via write-and-rename)
-# Lines in $HOME but not the repo show as +; lines only in the repo show as -.
-_ingest_patch() {
+# Everything that could be carried back to the dev checkout, as "kind<TAB>rel"
+# lines with rel relative to the repo root:
+#   edit   a tracked file changed inside the installed clone
+#   new    an untracked file inside the installed clone
+#   copy   a real file in $HOME that shadows a dotfiles/ entry (a pre-symlink
+#          copy, or a link some tool replaced via write-and-rename)
+ingest_candidates() {
   local src rel dst
   if [[ "$BASE" == "$DOTFILES_DIR" ]]; then
-    git -C "$DOTFILES_DIR" --no-pager diff --no-color HEAD
-    git -C "$DOTFILES_DIR" ls-files --others --exclude-standard -z \
-      | while IFS= read -r -d '' rel; do
-          diff -u --label /dev/null --label "b/$rel" /dev/null "$DOTFILES_DIR/$rel" || true
-        done
+    git -C "$DOTFILES_DIR" diff --name-only HEAD | sed $'s/^/edit\t/'
+    git -C "$DOTFILES_DIR" ls-files --others --exclude-standard | sed $'s/^/new\t/'
   fi
-
   while IFS= read -r -d '' src; do
     rel="${src#"$BASE"/}"
     dst="$HOME/${rel#dotfiles/}"
     [[ -f "$dst" && ! -L "$dst" ]] || continue
-    diff -u --label "a/$rel" --label "b/$rel" "$src" "$dst" || true
+    cmp -s "$src" "$dst" || printf 'copy\t%s\n' "$rel"
   done < <(find "$BASE/dotfiles" -type f -print0)
 }
 
-cmd_ingest() {
-  local apply="${1:-}" patch
-  [[ -z "$apply" || "$apply" == --apply ]] || { usage; exit 1; }
-  patch="$(mktemp "${TMPDIR:-/tmp}/dotty-ingest.XXXXXX")"
-  _ingest_patch > "$patch"
+# One candidate as a patch. Lines on the host but not in the repo show as +.
+ingest_one() {
+  local kind="$1" rel="$2"
+  case "$kind" in
+    edit) git -C "$DOTFILES_DIR" --no-pager diff --no-color HEAD -- "$rel" ;;
+    new)  diff -u --label /dev/null --label "b/$rel" /dev/null "$DOTFILES_DIR/$rel" || true ;;
+    copy) diff -u --label "a/$rel" --label "b/$rel" "$BASE/$rel" "$HOME/${rel#dotfiles/}" || true ;;
+  esac
+}
 
-  if [[ ! -s "$patch" ]]; then
+# dotty ingest [--apply] [--pick] [path...]
+# Hunks are not chosen here. --apply leaves the result unstaged in the dev
+# checkout, where `git add -p` already does that job.
+cmd_ingest() {
+  local line rel w patch
+  local -a cands keep rels
+
+  cands=(${(f)"$(ingest_candidates)"})
+  if (( $# )); then
+    for line in $cands; do
+      rel="${line#*$'\t'}"
+      for w in "$@"; do
+        w="${w%/}"
+        [[ "$rel" == "$w" || "$rel" == "$w"/* ]] && { keep+=("$line"); break; }
+      done
+    done
+    cands=($keep)
+  fi
+
+  if [[ -n $PICK ]] && (( ${#cands} )); then
+    command -v gum >/dev/null 2>&1 || die "--pick needs gum (brew install gum); or name the paths: dotty ingest <path>..."
+    rels=(${(f)"$(gum choose --no-limit --header 'Edits to ingest: space selects, enter confirms' -- ${cands#*$'\t'} || true)"})
+    keep=()
+    for line in $cands; do
+      (( ${rels[(Ie)${line#*$'\t'}]} )) && keep+=("$line")
+    done
+    cands=($keep)
+  fi
+
+  if (( ${#cands} == 0 )); then
     say "Nothing to ingest: \$HOME and $BASE match the repo."
-    rm -f "$patch"
     return 0
   fi
 
-  if [[ "$apply" != --apply ]]; then
+  patch="$(mktemp "${TMPDIR:-/tmp}/dotty-ingest.XXXXXX")"
+  for line in $cands; do
+    ingest_one "${line%%$'\t'*}" "${line#*$'\t'}"
+  done > "$patch"
+
+  if [[ -z $APPLY ]]; then
     cat "$patch"
     rm -f "$patch"
     return 0
   fi
 
-  [[ -d "$DOTFILES_HOME/.git" || -f "$DOTFILES_HOME/.git" ]] \
-    || die "no dev checkout at $DOTFILES_HOME (set DOTFILES_HOME)"
+  [[ -e "$DOTFILES_HOME/.git" ]] || die "no dev checkout at $DOTFILES_HOME (set DOTFILES_HOME)"
   # Plain apply leaves the result unstaged for review; --3way (which stages)
   # is the fallback when the dev checkout has moved on.
   if git -C "$DOTFILES_HOME" apply "$patch" 2>/dev/null || git -C "$DOTFILES_HOME" apply --3way "$patch"; then
@@ -682,6 +815,11 @@ for arg in "$@"; do
     -n|--dry-run) DRY_RUN=1 ;;
     -v|--verbose) VERBOSE=1 ;;
     -h|--help)    usage; exit 0 ;;
+    --keep)       KEEP=1 ;;
+    --fetch)      FETCH=1 ;;
+    --apply)      APPLY=1 ;;
+    --pick)       PICK=1 ;;
+    -*)           usage; exit 1 ;;
     *) if [[ -z $CMD ]]; then CMD="$arg"; else ARGS+=("$arg"); fi ;;
   esac
 done
@@ -696,6 +834,6 @@ case "$CMD" in
   pull)    cmd_pull ;;
   status)  cmd_status ;;
   doctor)  (( ${#ARGS} <= 1 )) || { usage; exit 1; }; cmd_doctor "${ARGS[1]:-}" ;;
-  ingest)  (( ${#ARGS} <= 1 )) || { usage; exit 1; }; cmd_ingest "${ARGS[1]:-}" ;;
+  ingest)  cmd_ingest "${ARGS[@]}" ;;
   *)       usage; exit 1 ;;
 esac
