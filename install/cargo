@@ -4,7 +4,9 @@
 #
 # Each non-comment line is "<crate> [install flags]", passed to cargo install.
 # Mirrors install/npm + npm.d. Crates already in `cargo install --list` are
-# skipped so re-runs are cheap.
+# skipped so re-runs are cheap. That also means a crate stays at the version
+# of its first install; --upgrade hands every crate to `cargo install` again,
+# which builds a newer release when one exists and is a no-op otherwise.
 
 set -e
 
@@ -13,16 +15,22 @@ CARGO_D="$SCRIPT_DIR/cargo.d"
 
 # Parse options
 SET=""
+UPGRADE=""
 while [[ $# -gt 0 ]]; do
     case $1 in
         --set|-s)
             SET="$2"
             shift 2
             ;;
+        --upgrade|-u)
+            UPGRADE=1
+            shift
+            ;;
         --help|-h)
             echo "Usage: $0 [options]"
             echo "Options:"
             echo "  --set, -s <name>  Install only crates.<name> (cli, ...)"
+            echo "  --upgrade, -u     Also upgrade crates that are already installed"
             echo "  --help, -h        Show this help message"
             echo ""
             echo "Without options, installs every set in $CARGO_D."
@@ -52,7 +60,7 @@ is_installed() {
 install_crate() {
     local crate="$1"
     shift
-    if is_installed "$crate"; then
+    if is_installed "$crate" && [[ -z "$UPGRADE" ]]; then
         echo "  cargo -> $crate (already installed, skipping)"
         return 0
     fi
