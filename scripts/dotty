@@ -1,0 +1,570 @@
+#!/usr/bin/env zsh
+#
+# dotty - install this repo on a host, and report where the host differs.
+#
+# $HOME links into a dedicated, read-only clone at $DOTFILES_DIR (default
+# ~/.local/share/dotfiles) that tracks main only. Day-to-day edits happen in
+# the dev checkout ($DOTFILES_HOME); they reach this machine by merging to main
+# and running `dotty pull`. A mistake in the dev checkout therefore never leaks
+# system-wide. See doc/DOTTY.md for the whole picture.
+#
+# Usage: dotty [-n|--dry-run] [-v|--verbose] <command>
+#   install          clone (if needed) + link
+#   clone            clone main into $DOTFILES_DIR and install guard hooks
+#   link             symlink dotfiles/*, scripts and fns into $HOME
+#   pull             fast-forward main (autostash local edits), then relink
+#   status           branch, dirty files and link health of the clone
+#   doctor [lens]    problems-only report of host against repo; -v lists matches
+#                    lens: clone, files, symlinks, brew, mise, or all (verbose)
+#   ingest [--apply] print local edits ($HOME and the clone) as a patch against
+#                    the repo; --apply applies it to the dev checkout
+#
+set -euo pipefail
+
+# The repo this script lives in. ${0:A} resolves symlinks, so a run
+# through ~/.scripts/dotty still finds the repo and not $HOME.
+SELF="${0:A}"
+ROOT="${SELF:h:h}"
+
+# Pinned to ~/.local/share on purpose: .exports points XDG_DATA_HOME at
+# ~/Library/Application Support, and a path with a space is a poor link target.
+DOTFILES_DIR="${DOTFILES_DIR:-$HOME/.local/share/dotfiles}"
+DOTFILES_HOME="${DOTFILES_HOME:-$HOME/Git/indexzero/dotfiles}"
+DOTFILES_REMOTE="${DOTFILES_REMOTE:-https://github.com/indexzero/dotfiles.git}"
+DOTFILES_BRANCH="${DOTFILES_BRANCH:-main}"
+BACKUP_DIR="$HOME/.backup/dotfiles-$(date +%Y%m%d-%H%M%S)"
+DRY_RUN="${DRY_RUN:-}"
+
+# What the lenses compare the host against: the installed clone once it
+# exists, and until then the repo this script runs from.
+BASE="$ROOT"
+[[ -d "$DOTFILES_DIR/.git" ]] && BASE="$DOTFILES_DIR"
+
+say()  { print -r -- "$*"; }
+warn() { print -u2 -P "%F{yellow}dotty:%f $*"; }
+die()  { print -u2 -P "%F{red}dotty:%f $*"; exit 1; }
+run()  { if [[ -n $DRY_RUN ]]; then say "(dry-run) $*"; else "$@"; fi; }
+
+need_clone() {
+  [[ -d "$DOTFILES_DIR/.git" ]] || die "no clone at $DOTFILES_DIR (run: dotty clone)"
+}
+
+# ── guard ─────────────────────────────────────────────────────────────────────
+# Light protection for the clone: commits are refused and pushes go nowhere.
+# Set DOTFILES_ALLOW_COMMIT=1 to override for a one-off.
+install_guards() {
+  local hook="$DOTFILES_DIR/.git/hooks/pre-commit"
+  [[ -n $DRY_RUN ]] && { say "(dry-run) install guard hooks"; return; }
+  cat > "$hook" <<HOOK
+#!/bin/sh
+[ -n "\$DOTFILES_ALLOW_COMMIT" ] && exit 0
+echo "dotty: $DOTFILES_DIR is the installed, read-only clone." >&2
+echo "dotty: make the change in $DOTFILES_HOME, merge to $DOTFILES_BRANCH, then 'dotty pull'." >&2
+echo "dotty: to carry local edits over, run 'dotty ingest'." >&2
+exit 1
+HOOK
+  chmod +x "$hook"
+  git -C "$DOTFILES_DIR" remote set-url --push origin no_push
+}
+
+cmd_clone() {
+  if [[ -d "$DOTFILES_DIR/.git" ]]; then
+    say "Clone exists at $DOTFILES_DIR"
+  else
+    say "Cloning $DOTFILES_REMOTE ($DOTFILES_BRANCH) into $DOTFILES_DIR"
+    run mkdir -p "${DOTFILES_DIR:h}"
+    run git clone --branch "$DOTFILES_BRANCH" --single-branch "$DOTFILES_REMOTE" "$DOTFILES_DIR"
+  fi
+  install_guards
+}
+
+# ── link ──────────────────────────────────────────────────────────────────────
+# link_one SRC DST: make DST a symlink to SRC, backing up whatever was there.
+link_one() {
+  local src="$1" dst="$2"
+  if [[ -L "$dst" ]]; then
+    [[ "$(readlink "$dst")" == "$src" ]] && return 0
+    say "Relinking $dst"
+    run rm "$dst"
+  elif [[ -e "$dst" ]]; then
+    local rel="${dst#$HOME/}"
+    say "Backing up $dst to $BACKUP_DIR/$rel"
+    BACKED_UP=1
+    run mkdir -p "${BACKUP_DIR}/${rel:h}"
+    run mv "$dst" "$BACKUP_DIR/$rel"
+  fi
+  run mkdir -p "${dst:h}"
+  say "Linking $dst -> $src"
+  run ln -s "$src" "$dst"
+}
+
+# Every link this installer owns, as "src<TAB>dst" lines.
+#   - top-level entries in dotfiles/ link whole
+#   - dotfiles/.config is shared with other apps, so its files link one by one
+#   - scripts/ and fns/ link as directories
+links() {
+  local root="$DOTFILES_DIR" f
+  for f in "$root"/dotfiles/.*(N) "$root"/dotfiles/*(N); do
+    [[ "${f:t}" == .config ]] && continue
+    printf '%s\t%s\n' "$f" "$HOME/${f:t}"
+  done
+  if [[ -d "$root/dotfiles/.config" ]]; then
+    for f in "$root"/dotfiles/.config/**/*(.ND); do
+      printf '%s\t%s\n' "$f" "$HOME/.config/${f#$root/dotfiles/.config/}"
+    done
+  fi
+  printf '%s\t%s\n' "$root/scripts" "$HOME/.scripts"
+  printf '%s\t%s\n' "$root/fns"     "$HOME/.fns"
+}
+
+cmd_link() {
+  need_clone
+  local src dst
+  links | while IFS=$'\t' read -r src dst; do link_one "$src" "$dst"; done
+  [[ -n ${BACKED_UP:-} ]] && say "Backups in $BACKUP_DIR"
+  return 0
+}
+
+# ── pull ──────────────────────────────────────────────────────────────────────
+cmd_pull() {
+  need_clone
+  if [[ -n "$(git -C "$DOTFILES_DIR" status --porcelain)" ]]; then
+    warn "local edits in the clone are stashed and re-applied around the pull:"
+    git -C "$DOTFILES_DIR" status --short >&2
+    warn "carry them to $DOTFILES_HOME with 'dotty ingest'"
+  fi
+  # Tracked edits ride a stash. Untracked files move aside instead: a
+  # fast-forward that adds the same path (the usual result of an ingest)
+  # would otherwise refuse to run, or the stash pop would refuse to restore.
+  local stashed="" aside="" f
+  local -a untracked
+  if [[ -z $DRY_RUN ]]; then
+    untracked=("${(@0)$(git -C "$DOTFILES_DIR" ls-files --others --exclude-standard -z)}")
+    untracked=(${untracked:#})
+    if (( ${#untracked} )); then
+      aside="$(mktemp -d "${TMPDIR:-/tmp}/dotty-pull.XXXXXX")"
+      for f in $untracked; do
+        mkdir -p "$aside/${f:h}" && mv "$DOTFILES_DIR/$f" "$aside/$f"
+      done
+    fi
+    if ! git -C "$DOTFILES_DIR" diff --quiet HEAD; then
+      git -C "$DOTFILES_DIR" stash push -q -m "dotty pull $(date +%F)"
+      stashed=1
+    fi
+  fi
+
+  run git -C "$DOTFILES_DIR" pull -q --ff-only origin "$DOTFILES_BRANCH"
+
+  if [[ -n $stashed ]] && ! git -C "$DOTFILES_DIR" stash pop -q 2>/dev/null; then
+    git -C "$DOTFILES_DIR" checkout -q -- . 2>/dev/null || true
+    warn "local edits did not re-apply cleanly; they are kept in the clone's stash"
+    warn "inspect: git -C \"$DOTFILES_DIR\" stash show -p"
+    warn "if already ingested: git -C \"$DOTFILES_DIR\" stash drop"
+  fi
+  for f in $untracked; do
+    if [[ ! -e "$DOTFILES_DIR/$f" ]]; then
+      mv "$aside/$f" "$DOTFILES_DIR/$f"
+    elif cmp -s "$aside/$f" "$DOTFILES_DIR/$f"; then
+      rm -f "$aside/$f"
+    else
+      warn "upstream now has a different $f; your copy is at $aside/$f"
+    fi
+  done
+  [[ -n $aside ]] && find "$aside" -depth -type d -empty -delete
+  cmd_link
+}
+
+# ── status ────────────────────────────────────────────────────────────────────
+cmd_status() {
+  need_clone
+  local rc=0 branch ahead src dst
+  branch="$(git -C "$DOTFILES_DIR" symbolic-ref --short -q HEAD || echo '(detached)')"
+  say "clone   $DOTFILES_DIR"
+  say "branch  $branch @ $(git -C "$DOTFILES_DIR" rev-parse --short HEAD)"
+  [[ "$branch" == "$DOTFILES_BRANCH" ]] || { warn "clone is not on $DOTFILES_BRANCH"; rc=1; }
+  ahead="$(git -C "$DOTFILES_DIR" rev-list --count "origin/$DOTFILES_BRANCH..HEAD" 2>/dev/null || echo 0)"
+  (( ahead == 0 )) || { warn "clone has $ahead local commit(s) not on origin/$DOTFILES_BRANCH"; rc=1; }
+  if [[ -n "$(git -C "$DOTFILES_DIR" status --porcelain)" ]]; then
+    warn "clone has local edits (dotty ingest):"
+    git -C "$DOTFILES_DIR" status --short >&2
+    rc=1
+  fi
+  if [[ -n "$(git -C "$DOTFILES_DIR" stash list)" ]]; then
+    warn "clone has stashed edits from an earlier pull:"
+    git -C "$DOTFILES_DIR" stash list >&2
+    rc=1
+  fi
+  while IFS=$'\t' read -r src dst; do
+    if [[ ! -L "$dst" ]]; then
+      if [[ -e "$dst" ]]; then warn "not a symlink: $dst"; else warn "missing: $dst"; fi
+      rc=1
+    elif [[ "$(readlink "$dst")" != "$src" ]]; then
+      warn "wrong target: $dst -> $(readlink "$dst")"
+      rc=1
+    fi
+  done < <(links)
+  (( rc == 0 )) && say "ok"
+  return $rc
+}
+
+# ── doctor ────────────────────────────────────────────────────────────────────
+# Visual language:
+#   ✓  green  — matches
+#   ~  yellow — differs
+#   ✗  red    — missing entirely
+#   -  dim    — skipped (tool not available)
+#
+# Symbol grammar:
+#   →   symlink currently points to (only here)
+#   $   shell command to run to fix
+#   -/+ removed/added lines in a diff
+#
+# By default only problems print: ✓/- are hidden and section headers appear
+# lazily, the first time a problem lands under them. -v/all restores the full
+# per-lens listing. _ISSUES tallies the summary.
+VERBOSE=0
+_ISSUES=0
+_PENDING=""
+
+_flush()   { [[ -n "$_PENDING" ]] && printf "\n\033[1m── %s\033[0m\n" "$_PENDING"; _PENDING=""; }
+_section() { _PENDING="$*"; [[ $VERBOSE == 1 ]] && _flush; return 0; }
+
+_ok()      { [[ $VERBOSE == 1 ]] || return 0; _flush; printf "  \033[2m✓  %s\033[0m\n" "$*"; }
+_skip()    { [[ $VERBOSE == 1 ]] || return 0; _flush; printf "  \033[2m-  %s\033[0m\n" "$*"; }
+_diff()    { _flush; _ISSUES=$((_ISSUES+1)); printf "  \033[33m~  %s\033[0m\n" "$*"; }
+_missing() { _flush; _ISSUES=$((_ISSUES+1)); printf "  \033[31m✗  %s\033[0m\n" "$*"; }
+_fix()     { printf "     \033[2m\$  %s\033[0m\n" "$*"; }
+_detail()  { printf "     \033[2m%s\033[0m\n" "$*"; }
+
+# Lines allowed to differ: tools that append to shell files post-install.
+_dynamic_line() {
+  [[ "$1" == *'wt config shell init'* ]] && return 0
+  [[ "$1" == *'GITHUB_TOKEN='* ]]        && return 0
+  [[ "$1" == *'# Added by '* ]]          && return 0
+  return 1
+}
+
+_normalize() {
+  local line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    _dynamic_line "$line" && continue
+    print -r -- "${line%"${line##*[![:space:]]}"}"
+  done < "$1"
+}
+
+# ── doctor: file lens ─────────────────────────────────────────────────────────
+check_files() {
+  _section "dotfiles"
+  local any_diff=0 src file dst src_norm dst_norm l
+
+  for src in "$BASE/dotfiles"/.*(N); do
+    [[ -f "$src" ]] || continue
+    file="${src:t}"
+    dst="$HOME/$file"
+
+    if [[ ! -e "$dst" && ! -L "$dst" ]]; then
+      _missing "$file"
+      _fix "dotty link"
+      any_diff=1
+      continue
+    fi
+
+    # Linked into the clone: identical by construction. Local edits made
+    # through the link show up in the clone lens instead.
+    if [[ -L "$dst" ]]; then
+      if [[ "$(readlink "$dst")" == "$src" ]]; then
+        _ok "$file"
+      else
+        _diff "$file  (links elsewhere)"
+        _detail "is:   $(readlink "$dst")"
+        _detail "want: $src"
+        _fix "dotty link"
+        any_diff=1
+      fi
+      continue
+    fi
+
+    src_norm="$(_normalize "$src")"
+    dst_norm="$(_normalize "$dst")"
+
+    if [[ "$src_norm" == "$dst_norm" ]]; then
+      _ok "$file"
+    else
+      _diff "$file"
+      diff <(print -r -- "$src_norm") <(print -r -- "$dst_norm") \
+        | grep '^[<>]' | head -12 \
+        | sed 's|^< |     \\x1b[31m- |; s|^> |     \\x1b[32m+ |' \
+        | while IFS= read -r l; do printf "%b\033[0m\n" "$l"; done || true
+      _fix "dotty ingest --apply   # keep the + lines"
+      _fix "dotty link             # then replace the copy with a link"
+      any_diff=1
+    fi
+  done
+
+  return $any_diff
+}
+
+# ── doctor: clone lens ────────────────────────────────────────────────────────
+# The clone should sit on main, match origin, and have no local edits. Edits
+# arrive when something writes through a symlink (installers appending to
+# ~/.zshrc, `git config --global`, an over-eager agent).
+check_clone() {
+  _section "clone"
+
+  if [[ ! -d "$DOTFILES_DIR/.git" ]]; then
+    _missing "no installed clone at $DOTFILES_DIR"
+    _fix "dotty install"
+    return 1
+  fi
+
+  local rc=0 branch ahead dirty line
+  branch="$(git -C "$DOTFILES_DIR" symbolic-ref --short -q HEAD || echo '(detached)')"
+  if [[ "$branch" == main ]]; then
+    _ok "on main @ $(git -C "$DOTFILES_DIR" rev-parse --short HEAD)"
+  else
+    _diff "on $branch, not main"
+    _fix "git -C \"$DOTFILES_DIR\" switch main"
+    rc=1
+  fi
+
+  ahead="$(git -C "$DOTFILES_DIR" rev-list --count origin/main..HEAD 2>/dev/null || echo 0)"
+  if [[ "$ahead" != 0 ]]; then
+    _diff "$ahead local commit(s) not on origin/main"
+    _fix "git -C \"$DOTFILES_DIR\" log origin/main..HEAD"
+    rc=1
+  fi
+
+  dirty="$(git -C "$DOTFILES_DIR" status --porcelain)"
+  if [[ -z "$dirty" ]]; then
+    _ok "no local edits"
+  else
+    while IFS= read -r line; do _diff "edited: ${line:3}"; done <<< "$dirty"
+    _fix "dotty ingest            # review the patch"
+    _fix "dotty ingest --apply    # copy it into $DOTFILES_HOME"
+    rc=1
+  fi
+
+  if [[ -n "$(git -C "$DOTFILES_DIR" stash list)" ]]; then
+    _diff "stashed edits left by an earlier 'dotty pull'"
+    _fix "git -C \"$DOTFILES_DIR\" stash show -p --include-untracked"
+    rc=1
+  fi
+
+  return $rc
+}
+
+# ── doctor: symlink lens ──────────────────────────────────────────────────────
+# _check_link NAME SRC DST [FIX]: DST should be a symlink to SRC.
+_check_link() {
+  local name="$1" src="$2" dst="$3" cmd="${4:-install/$1}"
+  if [[ ! -e "$dst" && ! -L "$dst" ]]; then
+    _missing "$name"
+    _fix "zsh $cmd"
+  elif [[ ! -L "$dst" ]]; then
+    _diff "$name  (not a symlink)"
+    _fix "zsh $cmd"
+  elif [[ "$(readlink "$dst")" != "$src" ]]; then
+    _diff "$name"
+    _detail "is:   $(readlink "$dst")"
+    _detail "want: $src"
+    _fix "zsh $cmd"
+  else
+    _ok "$name"
+  fi
+}
+
+check_symlinks() {
+  _section "symlinks"
+  local config="${XDG_CONFIG_HOME:-$HOME/Library/Application Support}"
+  local support="$HOME/Library/Application Support"
+
+  # ghostty is a terminal: a headless profile never links its settings.
+  if [[ "$(tr -d '[:space:]' < "$config/dotfiles/profile" 2>/dev/null)" == headless ]]; then
+    _skip "ghostty (omitted by profile headless)"
+  else
+    _check_link "ghostty" "$BASE/settings/ghostty" "$support/com.mitchellh.ghostty"
+  fi
+  _check_link "mise"      "$BASE/settings/mise"     "$support/mise"
+  _check_link "starship"  "$BASE/settings/starship" "$support/starship"
+  _check_link "worktrunk" "$BASE/settings/worktrunk/config.toml" \
+    "${XDG_CONFIG_HOME:-$HOME/.config}/worktrunk/config.toml" "install/worktrunk"
+}
+
+# ── doctor: brew lens ─────────────────────────────────────────────────────────
+check_brew() {
+  _section "brew"
+
+  if ! command -v brew >/dev/null 2>&1; then
+    _skip "brew not installed"
+    return 0
+  fi
+
+  local brewfile_dir="$BASE/install/brew.d"
+  local any_diff=0 brewfile bfname out l
+
+  # Sets the machine profile omits (install/bootstrap.zsh records the profile;
+  # brew.d/profiles maps it). Those are not drift on this machine.
+  local profile_file="${XDG_CONFIG_HOME:-$HOME/Library/Application Support}/dotfiles/profile"
+  local profile="" omitted=""
+  if [[ -f "$profile_file" ]]; then
+    profile="$(tr -d '[:space:]' < "$profile_file")"
+    omitted="$(awk -v p="$profile" '$1 == p { $1 = ""; print }' "$brewfile_dir/profiles")"
+  fi
+
+  for brewfile in "$brewfile_dir"/Brewfile.*(N); do
+    bfname="${brewfile:t}"
+    if [[ " ${omitted} " == *" ${bfname#Brewfile.} "* ]]; then
+      _skip "$bfname (omitted by profile $profile)"
+      continue
+    fi
+    if out="$(brew bundle check --verbose --file="$brewfile" 2>&1)"; then
+      _ok "$bfname"
+    else
+      _diff "$bfname"
+      # Keep only the actionable "→ Formula/Cask X needs ..." lines; everything
+      # else is Homebrew auto-update / tap chatter we don't want in the report.
+      print -r -- "$out" \
+        | grep '→' \
+        | sed 's/^[[:space:]]*→ /     \\x1b[31m✗  /' \
+        | while IFS= read -r l; do printf "%b\033[0m\n" "$l"; done || true
+      _fix "brew bundle install --file=$brewfile"
+      any_diff=1
+    fi
+  done
+
+  return $any_diff
+}
+
+# ── doctor: mise lens ─────────────────────────────────────────────────────────
+check_mise() {
+  _section "mise"
+
+  if ! command -v mise >/dev/null 2>&1; then
+    _skip "mise not installed"
+    return 0
+  fi
+
+  local missing_tools line
+  missing_tools="$(XDG_CONFIG_HOME="$HOME/Library/Application Support" \
+    MISE_DATA_DIR="$HOME/.local/share/mise" \
+    mise ls --missing 2>/dev/null | grep -v '^$' || true)"
+
+  if [[ -z "$missing_tools" ]]; then
+    _ok "all tools installed"
+  else
+    while IFS= read -r line; do
+      [[ -z "$line" ]] && continue
+      _missing "$line"
+    done <<< "$missing_tools"
+    _fix "mise install"
+  fi
+}
+
+# dotty doctor [lens]: one lens, or every lens with a summary.
+LENSES=(clone files symlinks brew mise)
+
+cmd_doctor() {
+  local mode="${1:-doctor}" rc=0 lens
+  [[ "$mode" == all ]] && VERBOSE=1   # `all` is the full, verbose listing
+
+  if (( ${LENSES[(Ie)$mode]} )); then
+    "check_$mode" || rc=1
+    print
+    return $rc
+  fi
+  [[ "$mode" == (doctor|all) ]] || { usage; exit 1; }
+
+  [[ $VERBOSE == 1 ]] || printf "\n\033[1m══ dotty doctor ══\033[0m\n"
+  for lens in $LENSES; do
+    "check_$lens" || rc=1
+  done
+
+  if   (( _ISSUES == 0 )); then printf "\n\033[2m✓ No issues — system healthy.\033[0m\n"
+  elif (( _ISSUES == 1 )); then printf "\n\033[33m1 issue found.\033[0m System otherwise healthy.\n"
+  else                          printf "\n\033[33m%d issues found.\033[0m\n" "$_ISSUES"
+  fi
+  return $rc
+}
+
+# ── ingest ────────────────────────────────────────────────────────────────────
+# Emit one patch, relative to the repo root, covering:
+#   1. tracked and untracked edits inside the installed clone
+#   2. real files in $HOME that shadow a dotfiles/ entry (pre-symlink copies,
+#      or links some tool replaced with a file via write-and-rename)
+# Lines in $HOME but not the repo show as +; lines only in the repo show as -.
+_ingest_patch() {
+  local src rel dst
+  if [[ "$BASE" == "$DOTFILES_DIR" ]]; then
+    git -C "$DOTFILES_DIR" --no-pager diff --no-color HEAD
+    git -C "$DOTFILES_DIR" ls-files --others --exclude-standard -z \
+      | while IFS= read -r -d '' rel; do
+          diff -u --label /dev/null --label "b/$rel" /dev/null "$DOTFILES_DIR/$rel" || true
+        done
+  fi
+
+  while IFS= read -r -d '' src; do
+    rel="${src#"$BASE"/}"
+    dst="$HOME/${rel#dotfiles/}"
+    [[ -f "$dst" && ! -L "$dst" ]] || continue
+    diff -u --label "a/$rel" --label "b/$rel" "$src" "$dst" || true
+  done < <(find "$BASE/dotfiles" -type f -print0)
+}
+
+cmd_ingest() {
+  local apply="${1:-}" patch
+  [[ -z "$apply" || "$apply" == --apply ]] || { usage; exit 1; }
+  patch="$(mktemp "${TMPDIR:-/tmp}/dotty-ingest.XXXXXX")"
+  _ingest_patch > "$patch"
+
+  if [[ ! -s "$patch" ]]; then
+    say "Nothing to ingest: \$HOME and $BASE match the repo."
+    rm -f "$patch"
+    return 0
+  fi
+
+  if [[ "$apply" != --apply ]]; then
+    cat "$patch"
+    rm -f "$patch"
+    return 0
+  fi
+
+  [[ -d "$DOTFILES_HOME/.git" || -f "$DOTFILES_HOME/.git" ]] \
+    || die "no dev checkout at $DOTFILES_HOME (set DOTFILES_HOME)"
+  # Plain apply leaves the result unstaged for review; --3way (which stages)
+  # is the fallback when the dev checkout has moved on.
+  if git -C "$DOTFILES_HOME" apply "$patch" 2>/dev/null || git -C "$DOTFILES_HOME" apply --3way "$patch"; then
+    rm -f "$patch"
+    say "Applied to $DOTFILES_HOME. Review with: git -C \"$DOTFILES_HOME\" diff"
+    say "Once merged to main, 'dotty pull' brings the clone back to clean."
+  else
+    die "patch did not apply cleanly; kept at $patch"
+  fi
+}
+
+# ── dispatch ──────────────────────────────────────────────────────────────────
+usage() { sed -n '/^# Usage:/,/^#$/p' "$SELF" | sed 's/^# \{0,1\}//' >&2; }
+
+CMD=""
+ARGS=()
+for arg in "$@"; do
+  case "$arg" in
+    -n|--dry-run) DRY_RUN=1 ;;
+    -v|--verbose) VERBOSE=1 ;;
+    -h|--help)    usage; exit 0 ;;
+    *) if [[ -z $CMD ]]; then CMD="$arg"; else ARGS+=("$arg"); fi ;;
+  esac
+done
+
+# Only doctor and ingest take an argument.
+[[ "$CMD" == (doctor|ingest) ]] || (( ${#ARGS} == 0 )) || { usage; exit 1; }
+
+case "$CMD" in
+  install) cmd_clone; cmd_link ;;
+  clone)   cmd_clone ;;
+  link)    cmd_link ;;
+  pull)    cmd_pull ;;
+  status)  cmd_status ;;
+  doctor)  (( ${#ARGS} <= 1 )) || { usage; exit 1; }; cmd_doctor "${ARGS[1]:-}" ;;
+  ingest)  (( ${#ARGS} <= 1 )) || { usage; exit 1; }; cmd_ingest "${ARGS[1]:-}" ;;
+  *)       usage; exit 1 ;;
+esac

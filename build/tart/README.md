@@ -145,7 +145,7 @@ refs, not the working tree.
 - **Nix.** The Determinate installer creates an APFS volume for the store.
   This works inside Virtualization.framework guests.
 - **`devenv.lock`.** Generated into the clone's `workstation/` on first
-  deploy. `hostdiff ingest` carries it back to the checkout.
+  deploy. `dotty ingest` carries it back to the checkout.
 
 ## Disk
 

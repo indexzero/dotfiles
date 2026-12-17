@@ -26,7 +26,7 @@ curl -fsSL https://raw.githubusercontent.com/indexzero/dotfiles/main/install/boo
 ```
 
 It installs the Command Line Tools and Homebrew, clones this repo to
-`~/Git/indexzero/dotfiles`, runs `./install/dotfiles install`, then every
+`~/Git/indexzero/dotfiles`, runs `./scripts/dotty install`, then every
 installer in the table below in order, and finishes with Nix and the
 `workstation/` devenv machine. Every step is idempotent, so re-running is
 how you resume. `BOOTSTRAP_SKIP="brew nix"` skips steps;
@@ -36,7 +36,7 @@ unless asked for.
 A machine without a display takes the `headless` profile, which omits the
 brew sets it has no use for (`terminal`, `desktop`, `databases`) and the
 ghostty link. The profile is recorded once in
-`$XDG_CONFIG_HOME/dotfiles/profile`; `install/brew`, `hostdiff`, and later
+`$XDG_CONFIG_HOME/dotfiles/profile`; `install/brew`, `dotty doctor`, and later
 bootstrap runs honour it from then on. See `install/brew.d/profiles`.
 
 To try a branch before it merges, in a VM:
@@ -55,8 +55,8 @@ The pieces, for running one at a time:
 | Script | Description |
 |:-------|:------------|
 | `./install/bootstrap.zsh` | Everything below, from a blank machine |
-| `./install/setup.sh` | Base system setup, runs `./install/dotfiles install` |
-| `./install/dotfiles` | Clone `main` and symlink dotfiles into `~` |
+| `./install/setup.sh` | Base system setup, runs `./scripts/dotty install` |
+| `./scripts/dotty` | Clone `main` and symlink dotfiles into `~`; see [doc/DOTTY.md](doc/DOTTY.md) |
 | `./install/nix` | [Nix] seed via [devenv] machines, see `workstation/` |
 | `./install/checks` | Small fixes for things installed by hand; reports, then offers each |
 | `./install/brew` | [Homebrew] formulae and casks |
@@ -77,21 +77,24 @@ into a dev checkout. Edits made in a dev checkout reach the machine only
 after they merge to `main`:
 
 ```zsh
-dotfiles pull     # fast-forward the clone to origin/main, then relink
-dotfiles status   # branch, local edits, and link health
+dotty pull     # fast-forward the clone to origin/main, then relink
+dotty status   # branch, local edits, and link health
+dotty doctor   # where the host differs from the repo, with the fix for each
 ```
 
 The clone refuses commits and has no push URL. Anything that writes
 through a symlink still edits the clone, for example an installer that
-appends to `~/.zshrc`. Carry those edits back with `hostdiff`:
+appends to `~/.zshrc`. Carry those edits back with `dotty ingest`:
 
 ```zsh
-hostdiff clone            # list local edits in the clone
-hostdiff ingest           # print them, plus any copies shadowing a link, as a patch
-hostdiff ingest --apply   # apply that patch to $DOTFILES_HOME for review
+dotty doctor clone     # list local edits in the clone
+dotty ingest           # print them, plus any copies shadowing a link, as a patch
+dotty ingest --apply   # apply that patch to $DOTFILES_HOME for review
 ```
 
-Once the change merges to `main`, `dotfiles pull` returns the clone to clean.
+Once the change merges to `main`, `dotty pull` returns the clone to clean.
+[doc/DOTTY.md](doc/DOTTY.md) draws the whole loop. `dotfiles` and `hostdiff`
+still run; each prints its new name and hands over to `dotty`.
 
 ### Peripherals
 
@@ -105,7 +108,7 @@ Structure
 
 ### Configuration
 
-Core dotfiles that `./install/dotfiles` symlinks into `~` from the installed clone:
+Core dotfiles that `dotty link` symlinks into `~` from the installed clone:
 
 | File | Description |
 |:-----|:------------|

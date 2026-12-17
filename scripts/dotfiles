@@ -1,5 +1,6 @@
 #!/usr/bin/env zsh
-# dotfiles - entry point for install/dotfiles in whichever repo this lives in.
-# On PATH via ~/.scripts, which links into the installed clone, so
-# `dotfiles pull` always runs the installed copy of the installer.
-exec zsh "${0:A:h}/../install/dotfiles" "$@"
+# dotfiles - the old name for dotty. Kept so old notes and old habits still
+# work. A bare `dotfiles` meant `dotfiles status`.
+print -u2 -r -- "dotfiles: this command is now 'dotty' (same subcommands)"
+[[ -n "${@:#-*}" ]] || set -- "$@" status
+exec zsh "${0:A:h}/dotty" "$@"

@@ -5,7 +5,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/indexzero/dotfiles/main/install/bootstrap.zsh | zsh
 #
 # Runs, in order: Command Line Tools, Homebrew, a dev checkout of this repo,
-# the installed clone + symlinks (install/dotfiles), every Brewfile set, mise
+# the installed clone + symlinks (scripts/dotty), every Brewfile set, mise
 # and the runtimes, the per-tool installers, then Nix + the devenv machine
 # (install/nix). Every step is idempotent, so re-running after a failure is
 # the resume mechanism; a failed step prints the BOOTSTRAP_SKIP line to use.
@@ -40,7 +40,7 @@ bootstrap_main() {
   : "${BOOTSTRAP_SKIP:=editors hammerspoon}"
   : "${BOOTSTRAP_ONLY:=}"
   export DOTFILES_HOME DOTFILES_DIR DOTFILES_REMOTE
-  export DOTFILES_BRANCH="$DOTFILES_REF"   # install/dotfiles clones this branch
+  export DOTFILES_BRANCH="$DOTFILES_REF"   # scripts/dotty clones this branch
 
   # The same XDG layout dotfiles/.exports sets for interactive shells. Tools
   # configured during this run (brew trust, mise) write under these paths and
@@ -117,7 +117,7 @@ bootstrap_main() {
     note "ref=$DOTFILES_REF  profile=$BOOTSTRAP_PROFILE  checkout=$DOTFILES_HOME  clone=$DOTFILES_DIR"
     case "$BOOTSTRAP_PROFILE" in desktop|headless) ;; *) die "BOOTSTRAP_PROFILE must be desktop or headless, not '$BOOTSTRAP_PROFILE'" ;; esac
     note "macOS $(sw_vers -productVersion)  $(uname -m)  user=$USER"
-    [[ "$DOTFILES_REF" == main ]] || warn "DOTFILES_REF=$DOTFILES_REF: the clone will track that branch; 'hostdiff clone' reports it until you re-clone from main"
+    [[ "$DOTFILES_REF" == main ]] || warn "DOTFILES_REF=$DOTFILES_REF: the clone will track that branch; 'dotty doctor clone' reports it until you re-clone from main"
   }
 
   # Command Line Tools give us git, make, and the SDK. The softwareupdate
@@ -191,12 +191,13 @@ bootstrap_main() {
   # the README used to ask for is not needed.
   step_dotfiles() {
     mkdir -p "$HOME/.backup"
-    zsh "$DOTFILES_HOME/install/dotfiles" install
+    # By path: ~/.scripts is one of the links this step is about to make.
+    zsh "$DOTFILES_HOME/scripts/dotty" install
     # On a re-run the clone already exists; fast-forward it so fixes pushed
     # to DOTFILES_REF reach the clone, not just the checkout.
-    zsh "$DOTFILES_HOME/install/dotfiles" pull
-    [[ -L "$HOME/.zshrc" ]] || die "install/dotfiles did not link ~/.zshrc"
-    # Record the profile once; install/brew and hostdiff read it from here on.
+    zsh "$DOTFILES_HOME/scripts/dotty" pull
+    [[ -L "$HOME/.zshrc" ]] || die "dotty install did not link ~/.zshrc"
+    # Record the profile once; install/brew and dotty doctor read it from here on.
     mkdir -p "$XDG_CONFIG_HOME/dotfiles"
     print -r -- "$BOOTSTRAP_PROFILE" > "$XDG_CONFIG_HOME/dotfiles/profile"
     note "profile $BOOTSTRAP_PROFILE recorded in $XDG_CONFIG_HOME/dotfiles/profile"
@@ -262,7 +263,7 @@ bootstrap_main() {
   # Nix via the Determinate installer (multi-user daemon, APFS volume, survives
   # macOS updates), then the devenv machine from the installed clone. See
   # workstation/README.md. devenv.lock is generated into the clone's
-  # workstation/ on first deploy; carry it back with `hostdiff ingest`.
+  # workstation/ on first deploy; carry it back with `dotty ingest`.
   step_nix() {
     if command -v nix >/dev/null 2>&1 || [[ -x /nix/var/nix/profiles/default/bin/nix ]]; then
       note "nix present"
@@ -281,11 +282,9 @@ bootstrap_main() {
   }
 
   step_doctor() {
-    # hostdiff is bash. Under zsh a `local` re-declared inside a loop prints
-    # the variable, which filled the doctor output with file=/out= lines.
-    local hd="$DOTFILES_DIR/scripts/hostdiff"
-    if [[ -x "$hd" ]]; then
-      bash "$hd" || warn "hostdiff reports drift (see above)"
+    local dotty="$DOTFILES_DIR/scripts/dotty"
+    if [[ -x "$dotty" ]]; then
+      zsh "$dotty" doctor || warn "dotty doctor reports drift (see above)"
     fi
     print
     hdr "Done. Next, by hand:"
@@ -293,9 +292,9 @@ bootstrap_main() {
     note "open a new terminal: zim builds its modules on the first .zshrc"
     note "restore the gitignored private files: dotfiles/.private, dotfiles/.ssh, .gitconfig-git*"
     note "git config --show-origin --get user.email   # confirm the identity include"
-    note "dotfiles status                              # clone on $DOTFILES_REF, links healthy"
-    note "hostdiff ingest                              # devenv.lock and any installer edits, back to $DOTFILES_HOME"
-    [[ "$DOTFILES_REF" == main ]] || note "DOTFILES_DIR=$DOTFILES_DIR tracks $DOTFILES_REF; re-run 'dotfiles clone' from main after it merges"
+    note "dotty status                                 # clone on $DOTFILES_REF, links healthy"
+    note "dotty ingest                                 # devenv.lock and any installer edits, back to $DOTFILES_HOME"
+    [[ "$DOTFILES_REF" == main ]] || note "DOTFILES_DIR=$DOTFILES_DIR tracks $DOTFILES_REF; re-run 'dotty clone' from main after it merges"
   }
 
   # ── runner ──────────────────────────────────────────────────────────────────
