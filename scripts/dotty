@@ -17,7 +17,7 @@
 #   status [--fetch] the clone (branch, edits, links) and what is in flight:
 #                    commits to pull, and dev checkout work not yet on main
 #   doctor [lens]    problems-only report of host against repo; -v lists matches
-#                    lens: clone, files, symlinks, brew, mise, cargo, or all
+#                    lens: clone, files, symlinks, brew, mise, cargo, nix, or all
 #                    (all is every lens, verbose)
 #   ingest [--apply] [--pick] [path...]
 #                    print local edits ($HOME and the clone) as a patch against
@@ -113,19 +113,36 @@ link_one() {
   run ln -s "$src" "$dst"
 }
 
+# in_clone LIST REL: would a clone hold REL? Always yes for the clone itself.
+# A dev checkout also holds private, untracked files (dotfiles/.private) that
+# a clone never gets, so ask git there. Without the Command Line Tools,
+# /usr/bin/git is a stub that opens an install dialog; do not call it.
+in_clone() {
+  [[ "$1" == "$DOTFILES_DIR" ]] && return 0
+  xcode-select -p >/dev/null 2>&1 || return 0
+  [[ -n "$(git -C "$1" ls-files -- "$2" 2>/dev/null | head -1)" ]]
+}
+
 # Every link this installer owns, as "src<TAB>dst" lines.
 #   - top-level entries in dotfiles/ link whole
 #   - dotfiles/.config is shared with other apps, so its files link one by one
 #   - scripts/ and fns/ link as directories
+#
+# links [LIST]: read the entries from LIST (default: the clone). The link
+# source is always the clone. `dotty -n install` passes this repo as LIST to
+# print the plan before a clone exists.
 links() {
-  local root="$DOTFILES_DIR" f
-  for f in "$root"/dotfiles/.*(N) "$root"/dotfiles/*(N); do
+  local list="${1:-$DOTFILES_DIR}" root="$DOTFILES_DIR" f rel
+  for f in "$list"/dotfiles/.*(N) "$list"/dotfiles/*(N); do
     [[ "${f:t}" == .config ]] && continue
-    printf '%s\t%s\n' "$f" "$HOME/${f:t}"
+    in_clone "$list" "dotfiles/${f:t}" || continue
+    printf '%s\t%s\n' "$root/dotfiles/${f:t}" "$HOME/${f:t}"
   done
-  if [[ -d "$root/dotfiles/.config" ]]; then
-    for f in "$root"/dotfiles/.config/**/*(.ND); do
-      printf '%s\t%s\n' "$f" "$HOME/.config/${f#$root/dotfiles/.config/}"
+  if [[ -d "$list/dotfiles/.config" ]]; then
+    for f in "$list"/dotfiles/.config/**/*(.ND); do
+      rel="${f#$list/dotfiles/.config/}"
+      in_clone "$list" "dotfiles/.config/$rel" || continue
+      printf '%s\t%s\n' "$root/dotfiles/.config/$rel" "$HOME/.config/$rel"
     done
   fi
   printf '%s\t%s\n' "$root/scripts" "$HOME/.scripts"
@@ -133,9 +150,15 @@ links() {
 }
 
 cmd_link() {
-  need_clone
-  local src dst
-  links | while IFS=$'\t' read -r src dst; do link_one "$src" "$dst"; done
+  local src dst list=""
+  if [[ -n $DRY_RUN && ! -d "$DOTFILES_DIR/.git" ]]; then
+    # Nothing to list yet. This repo stands in for the clone it will become.
+    say "(dry-run) no clone yet: the plan below reads $ROOT"
+    list="$ROOT"
+  else
+    need_clone
+  fi
+  links $list | while IFS=$'\t' read -r src dst; do link_one "$src" "$dst"; done
   [[ -n ${BACKED_UP:-} ]] && say "Backups in $BACKUP_DIR"
   return 0
 }
@@ -376,6 +399,7 @@ cmd_status() {
 #   ✗  red    — missing: recorded in the repo, absent from the host
 #   ~  yellow — differs, or outdated: installed, a newer release exists
 #   +  cyan   — unrecorded: installed on the host, absent from the repo
+#   ~  yellow — shadowed: nix installed it, and another copy is first on PATH
 #   -  dim    — skipped (tool not available)
 #
 # Symbol grammar:
@@ -388,14 +412,13 @@ cmd_status() {
 # per-lens listing.
 #
 # Missing and differing are problems: they count in _ISSUES and fail the
-# report. Outdated and unrecorded are advisories: each lens prints one count
-# line for them (-v lists the items) and the exit status ignores them. A
-# version pinned to "latest" is outdated most days; that must not turn every
-# run red.
+# report. Outdated, unrecorded and shadowed are advisories: each lens prints
+# one count line for them (-v lists the items) and the exit status ignores
+# them. A version pinned to "latest" is outdated most days; that must not turn
+# every run red.
 VERBOSE=0
 _ISSUES=0
-_OUTDATED=0
-_UNRECORDED=0
+typeset -A _ADVISED      # advisory kind -> items seen, for the summary
 _PENDING=""
 
 _flush()   { [[ -n "$_PENDING" ]] && printf "\n\033[1m── %s\033[0m\n" "$_PENDING"; _PENDING=""; }
@@ -408,18 +431,15 @@ _missing() { _flush; _ISSUES=$((_ISSUES+1)); printf "  \033[31m✗  %s\033[0m\n"
 _fix()     { printf "     \033[2m\$  %s\033[0m\n" "$*"; }
 _detail()  { printf "     \033[2m%s\033[0m\n" "$*"; }
 
-# _advisory KIND FIX ITEM...: KIND is outdated (~) or unrecorded (+).
+# _advisory KIND FIX ITEM...: KIND is outdated or shadowed (~), or
+# unrecorded (+).
 _advisory() {
   local kind="$1" fix="$2" sym='~' color=33 item
   shift 2
   (( $# )) || return 0
   _flush
-  if [[ "$kind" == unrecorded ]]; then
-    sym='+' color=36
-    _UNRECORDED=$((_UNRECORDED+$#))
-  else
-    _OUTDATED=$((_OUTDATED+$#))
-  fi
+  [[ "$kind" == unrecorded ]] && sym='+' color=36
+  _ADVISED[$kind]=$(( ${_ADVISED[$kind]:-0} + $# ))
   if [[ $VERBOSE == 1 ]]; then
     for item in "$@"; do printf "  \033[${color}m%s  %s\033[0m\n" "$sym" "$item"; done
   else
@@ -785,8 +805,70 @@ check_cargo() {
   return $rc
 }
 
+# ── doctor: nix lens ──────────────────────────────────────────────────────────
+# workstation/home.nix owns a slice of the tools (see workstation/README.md).
+# Reading that file would mean evaluating it, so the lens reads the result:
+# the profile home-manager built. Three things can be wrong, in order:
+#   nix is not installed       nothing in workstation/ has reached this host
+#   the profile does not exist nix is here, workstation/ was never deployed
+#   a program is shadowed      nix installed it, another copy wins on PATH
+# The last is the normal state of a host mid-migration from brew, so it is an
+# advisory. It is also how two copies of one tool go unnoticed.
+nix_profile_bin() {
+  local d
+  for d in "$HOME/.nix-profile/bin" \
+           "${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles/profile/bin" \
+           "$HOME/.local/state/nix/profiles/profile/bin" \
+           "/etc/profiles/per-user/$USER/bin"; do
+    [[ -d "$d" ]] && { print -r -- "$d"; return 0; }
+  done
+  return 1
+}
+
+check_nix() {
+  _section "nix"
+
+  if [[ ! -f "$BASE/workstation/home.nix" ]]; then
+    _skip "no workstation/home.nix in $BASE"
+    return 0
+  fi
+
+  if ! command -v nix >/dev/null 2>&1 && [[ ! -x /nix/var/nix/profiles/default/bin/nix ]]; then
+    _missing "nix is not installed; nothing in workstation/ has reached this host"
+    _fix "BOOTSTRAP_ONLY=nix zsh install/bootstrap.zsh"
+    return 1
+  fi
+  _ok "nix installed"
+
+  local bin prog first
+  local -a shadowed
+  if ! bin="$(nix_profile_bin)"; then
+    _missing "workstation/ is not deployed: no home-manager profile"
+    _fix "zsh install/nix"
+    return 1
+  fi
+  _ok "workstation/ deployed ($bin)"
+
+  if [[ ":$PATH:" != *":$bin:"* ]]; then
+    _missing "$bin is not on PATH"
+    _fix "exec zsh -l   # /etc/zshrc adds it; a shell older than the install lacks it"
+    return 1
+  fi
+
+  for prog in "$bin"/*(N:t); do
+    first="$(whence -p "$prog" 2>/dev/null || true)"
+    if [[ "$first" == "$bin/$prog" || "${first:A}" == /nix/store/* ]]; then
+      _ok "$prog"
+    else
+      shadowed+=("$prog  → $first")
+    fi
+  done
+  _advisory shadowed "brew uninstall <name>   # when the copy that wins is brew's" $shadowed
+  return 0
+}
+
 # dotty doctor [lens]: one lens, or every lens with a summary.
-LENSES=(clone files symlinks brew mise cargo)
+LENSES=(clone files symlinks brew mise cargo nix)
 
 cmd_doctor() {
   local mode="${1:-doctor}" rc=0 lens
@@ -808,8 +890,13 @@ cmd_doctor() {
   elif (( _ISSUES == 1 )); then printf "\n\033[33m1 issue found.\033[0m System otherwise healthy.\n"
   else                          printf "\n\033[33m%d issues found.\033[0m\n" "$_ISSUES"
   fi
-  if (( _OUTDATED + _UNRECORDED )); then
-    printf "\033[2m%d outdated, %d unrecorded.\033[0m" "$_OUTDATED" "$_UNRECORDED"
+  if (( ${#_ADVISED} )); then
+    local kind
+    local -a parts
+    for kind in outdated unrecorded shadowed; do
+      (( ${_ADVISED[$kind]:-0} )) && parts+=("${_ADVISED[$kind]} $kind")
+    done
+    printf "\033[2m%s.\033[0m" "${(j:, :)parts}"
     [[ $VERBOSE == 1 ]] || printf "\033[2m  dotty doctor -v lists them.\033[0m"
     print
   fi

@@ -201,7 +201,8 @@ dotty doctor
 ├── symlinks   every settings/ link points into the clone
 ├── brew       every Brewfile set the profile includes is installed
 ├── mise       every tool in settings/mise/config.toml is installed
-└── cargo      every crate in install/cargo.d/crates.* is installed
+├── cargo      every crate in install/cargo.d/crates.* is installed
+└── nix        workstation/ is deployed, and its programs win on PATH
 ```
 
 It prints only problems, and each problem comes with its fix:
@@ -229,7 +230,8 @@ ways, and each way has one symbol and one fix.
 
 Missing is a fault: the repository promises a tool the host lacks. The exit
 status is nonzero. Outdated and unrecorded are advisories. Each lens folds
-them into one count line, and `-v` unfolds it.
+them into one count line, and `-v` unfolds it. The nix lens adds a third
+advisory, shadowed, described below.
 
 ```
 ── mise
@@ -258,6 +260,22 @@ and the file never changes. Git has nothing to show, and nothing is missing.
 Only a question to the registry reveals the gap. The mise and brew lenses ask
 it. The same holds for crates: `install/cargo` skips what is installed, so
 `install/cargo --upgrade` is the way to move them.
+
+### What nix owns
+
+`workstation/home.nix` owns a slice of the tools, and brew can hold a copy of
+the same ones. The nix lens reads the profile that home-manager built, so it
+evaluates nothing. It asks three questions in order.
+
+```
+  nix is installed?            ✗  nothing in workstation/ has reached this host
+  workstation/ is deployed?    ✗  nix is here, the profile is not
+  each program wins on PATH?   ~  shadowed: another copy is found first
+```
+
+A shadowed program is an advisory. It is the normal state of a host partway
+from brew to nix, and it is how two copies of one tool go unnoticed.
+`dotty doctor -v nix` names each program and the copy that wins.
 
 ## A host that never moved in
 
