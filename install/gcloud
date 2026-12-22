@@ -18,8 +18,9 @@ if [ -x "$GCLOUD" ]; then
   "$GCLOUD" components update --quiet
 else
   echo "Installing Google Cloud SDK into $SDK_DIR..."
-  tmp="$(mktemp -t gcloud.XXXXXX).tar.gz"
-  trap 'rm -f "$tmp"' EXIT
+  tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/gcloud.XXXXXX")"
+  tmp="$tmpdir/sdk.tar.gz"
+  trap 'rm -rf "$tmpdir"' EXIT
   curl -fsSL -o "$tmp" "$TARBALL_URL"
   tar -xzf "$tmp" -C "$HOME"
   # .zshrc handles PATH and completion, so the installer touches no rc files.

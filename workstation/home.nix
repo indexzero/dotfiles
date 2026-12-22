@@ -36,7 +36,10 @@
     eza
     fd
     fzf
-    coreutils
+    # brew's coreutils adds g-prefixed names (gls, gstat). Plain `coreutils`
+    # here installs them unprefixed, ahead of /bin on PATH, and replaces the
+    # BSD ls, stat, date and mktemp that macOS scripts expect.
+    coreutils-prefixed
     duf
     dust
     xan        # xsv: archived upstream, gone from nixpkgs and Homebrew
