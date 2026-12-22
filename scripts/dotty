@@ -581,6 +581,7 @@ check_symlinks() {
   _check_link "starship"  "$BASE/settings/starship" "$support/starship"
   _check_link "worktrunk" "$BASE/settings/worktrunk/config.toml" \
     "${XDG_CONFIG_HOME:-$HOME/.config}/worktrunk/config.toml" "install/worktrunk"
+  _check_link "ssh"       "$BASE/settings/ssh/config" "$HOME/.ssh/config"
 }
 
 # ── doctor: brew lens ─────────────────────────────────────────────────────────

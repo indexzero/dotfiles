@@ -1,0 +1,37 @@
+#!/usr/bin/env zsh
+set -e
+
+# Link ~/.ssh/config from the installed clone, never from this checkout (see scripts/dotty).
+# Only the config file is linked: ~/.ssh itself stays a real directory for keys
+# and known_hosts.
+DOTFILES="${DOTFILES_DIR:-$HOME/.local/share/dotfiles}"
+[ -d "$DOTFILES/.git" ] || { echo "No installed clone at $DOTFILES; run dotty install first" >&2; exit 1; }
+SRC="$DOTFILES/settings/ssh/config"
+DST_DIR="$HOME/.ssh"
+DST="$DST_DIR/config"
+BACK="$HOME/.backup/ssh-config"
+
+# A restored dotfiles/.ssh makes ~/.ssh a symlink into the clone. Linking
+# config there would write into the clone, so skip it (dotty doctor still flags it).
+if [ -L "$DST_DIR" ]; then
+  echo "Skipping: $DST_DIR is a symlink to $(readlink "$DST_DIR"); not linking $DST into it" >&2
+  exit 0
+fi
+
+mkdir -p -m 700 "$DST_DIR"
+
+if [ -L "$DST" ]; then
+  if [ "$(readlink "$DST")" = "$SRC" ]; then
+    echo "Linked $DST -> $SRC (already)"
+    exit 0
+  fi
+  rm "$DST"
+elif [ -f "$DST" ]; then
+  echo "Backing up existing $DST to $BACK"
+  mkdir -p "${BACK:h}"
+  cp "$DST" "$BACK"
+  rm "$DST"
+fi
+
+echo "Linking $DST -> $SRC"
+ln -s "$SRC" "$DST"

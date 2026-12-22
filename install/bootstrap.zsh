@@ -244,7 +244,7 @@ bootstrap_main() {
   # keeps its config elsewhere (atuin).
   step_settings() {
     local s
-    for s in starship worktrunk vale; do
+    for s in starship worktrunk vale ssh; do
       zsh "$DOTFILES_HOME/install/$s"
     done
     # ghostty is a terminal: headed only.
