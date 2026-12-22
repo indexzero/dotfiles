@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+#
+# skst - stack stat: diff stats for every PR in a `gh stack`, plus the net
+#        lines the whole stack adds or removes against its trunk.
+#
+# Never switches branches. Stacks are read from:
+#   - `gh stack view --json` when no PR# is given and the current branch is in
+#     a locally tracked stack (includes unpushed work), else
+#   - the GitHub API (repos/{owner}/{repo}/stacks).
+# Commits that are not local yet are fetched from origin (refs/pull/N/head).
+#
+# Usage:
+#   skst [PR#] [--path PATHSPEC]... [--group]
+#
+#   PR#              any PR in the stack (default: the stack on the current branch)
+#   --path PATHSPEC  only count files matching PATHSPEC (a git pathspec; quote
+#                    globs so the shell leaves them alone). Repeatable; a file
+#                    matching any PATHSPEC is counted once.
+#   -g, --group      with --path: one table per PATHSPEC, then the combined table
+#   -h, --help       show this help
+#
+# Examples:
+#   skst                       # stack on the current branch
+#   skst 60                    # stack that PR #60 belongs to
+#   skst 60 --path './lib/*'   # only files under lib/
+#   skst 60 -g --path './lib/*' --path './test/*' --path '*.md'
+
+set -euo pipefail
+
+usage() { sed -n '3,/^$/p' "$0" | sed 's/^# \{0,1\}//'; }
+die() { printf 'skst: %s\n' "$*" >&2; exit 1; }
+
+PR=""
+PATHS=()
+GROUP=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --path) [ $# -ge 2 ] || die "--path needs a value"; PATHS+=("$2"); shift 2 ;;
+    --path=*) PATHS+=("${1#--path=}"); shift ;;
+    -g|--group) GROUP=1; shift ;;
+    -*) die "unknown option: $1 (see --help)" ;;
+    *)
+      [ -z "$PR" ] || die "only one PR# may be given"
+      PR="${1#\#}"
+      case "$PR" in ''|*[!0-9]*) die "not a PR number: $1" ;; esac
+      shift ;;
+  esac
+done
+[ "$GROUP" = 0 ] || [ ${#PATHS[@]} -gt 0 ] || die "--group needs at least one --path"
+
+for cmd in git gh jq; do
+  command -v "$cmd" >/dev/null 2>&1 || die "$cmd is required"
+done
+git rev-parse --git-dir >/dev/null 2>&1 || die "not inside a git repository"
+
+REPO="$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null)" \
+  || die "could not resolve the GitHub repository for $(pwd)"
+BRANCH="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+
+# All stacks in the repo, open and closed, as one JSON array.
+STACKS_JSON=""
+all_stacks() {
+  if [ -z "$STACKS_JSON" ]; then
+    STACKS_JSON="$(gh api --paginate "repos/$REPO/stacks" | jq -s 'add // []')" \
+      || die "could not list stacks for $REPO"
+  fi
+  printf '%s\n' "$STACKS_JSON"
+}
+
+# Print the open stacks (remote and locally tracked) and exit non-zero.
+no_stack() {
+  printf 'skst: %s\n' "$1" >&2
+  local listing local_file
+  listing="$(all_stacks | jq -r '
+    .[] | select(.open)
+    | "  #\(.number)  \(.base.ref) <- \([.pull_requests[].head.ref] | join(" <- "))"
+      + "  (PRs \([.pull_requests[] | "#\(.number)"] | join(" ")))"')"
+  local_file="$(git rev-parse --git-common-dir)/gh-stack"
+  if [ -f "$local_file" ]; then
+    listing="$listing"$'\n'"$(jq -r '
+      .stacks[] | select(.number == null)
+      | "  (local)  \(.trunk.branch) <- \([.branches[].branch] | join(" <- "))"' "$local_file")"
+  fi
+  listing="$(printf '%s\n' "$listing" | sed '/^[[:space:]]*$/d')"
+  if [ -n "$listing" ]; then
+    printf '\nStacks in %s:\n%s\n\nRun: skst <PR#>\n' "$REPO" "$listing" >&2
+  else
+    printf 'There are no open stacks in %s.\n' "$REPO" >&2
+  fi
+  exit 1
+}
+
+# Rows of "pr<TAB>branch<TAB>base_sha<TAB>head_sha", bottom of the stack first.
+ROWS=""
+STACK_LABEL=""
+
+# The trunk is not "in" a stack, even though `gh stack view` accepts it.
+if [ -z "$PR" ] && [ -n "$BRANCH" ] && LOCAL="$(gh stack view --json 2>/dev/null)" \
+  && jq -e --arg b "$BRANCH" 'any(.branches[]; .name == $b)' <<<"$LOCAL" >/dev/null; then
+  ROWS="$(jq -r '.branches[] | [(.pr.number // "-"), .name, .base, .head] | @tsv' <<<"$LOCAL")"
+  STACK_LABEL="local stack on $BRANCH"
+else
+  if [ -n "$PR" ]; then
+    NUMBER="$(all_stacks | jq -r --argjson pr "$PR" '
+      [.[] | select(any(.pull_requests[]; .number == $pr))]
+      | (map(select(.open)) + .) | .[0].number // empty')"
+    [ -n "$NUMBER" ] || no_stack "PR #$PR is not part of any stack in $REPO"
+  else
+    [ -n "$BRANCH" ] || no_stack "HEAD is detached and no PR# was given"
+    NUMBER="$(all_stacks | jq -r --arg b "$BRANCH" '
+      [.[] | select(.open) | select(any(.pull_requests[]; .head.ref == $b))]
+      | .[0].number // empty')"
+    [ -n "$NUMBER" ] || no_stack "no stack on the current branch ($BRANCH)"
+  fi
+  ROWS="$(gh api "repos/$REPO/stacks/$NUMBER" | jq -r '
+    .pull_requests[] | [.number, .head.ref, .base.sha, .head.sha] | @tsv')" \
+    || die "could not read stack #$NUMBER"
+  STACK_LABEL="stack #$NUMBER"
+fi
+[ -n "$ROWS" ] || die "$STACK_LABEL has no branches"
+
+# Fetch any commits we do not have yet, without touching branches.
+have() { git cat-file -e "$1^{commit}" 2>/dev/null; }
+MISSING=0
+while IFS=$'\t' read -r pr _ base head; do
+  have "$base" && have "$head" || MISSING=1
+done <<<"$ROWS"
+if [ "$MISSING" = 1 ]; then
+  REFSPECS=()
+  while IFS=$'\t' read -r pr _ _ _; do
+    [ "$pr" = "-" ] || REFSPECS+=("refs/pull/$pr/head")
+  done <<<"$ROWS"
+  git fetch -q origin "${REFSPECS[@]}" 2>/dev/null || true
+  while IFS=$'\t' read -r pr _ base head; do
+    for sha in "$base" "$head"; do
+      have "$sha" || git fetch -q origin "$sha" 2>/dev/null || true
+      have "$sha" || die "commit $sha (PR #$pr) is not available locally or on origin"
+    done
+  done <<<"$ROWS"
+fi
+
+# "files<TAB>added<TAB>removed" for base...head; remaining args are pathspecs.
+stat() {
+  local base="$1" head="$2"; shift 2
+  git diff --numstat "$base...$head" -- "$@" \
+    | awk -F'\t' '{ f++; if ($1 != "-") a += $1; if ($2 != "-") d += $2 }
+                  END { printf "%d\t%d\t%d\n", f, a, d }'
+}
+
+FIRST_BASE="$(head -n1 <<<"$ROWS" | cut -f3)"
+LAST_HEAD="$(tail -n1 <<<"$ROWS" | cut -f4)"
+
+# One table for the whole stack; args are the pathspecs to count (none = all).
+table() {
+  local pr branch base head f a d
+  {
+    printf 'PR\tBRANCH\tFILES\t+\t-\tNET\n'
+    while IFS=$'\t' read -r pr branch base head; do
+      IFS=$'\t' read -r f a d < <(stat "$base" "$head" "$@")
+      [ "$pr" = "-" ] || pr="#$pr"
+      printf '%s\t%s\t%s\t%s\t%s\t%+d\n' "$pr" "$branch" "$f" "$a" "$d" $((a - d))
+    done <<<"$ROWS"
+    IFS=$'\t' read -r f a d < <(stat "$FIRST_BASE" "$LAST_HEAD" "$@")
+    printf 'STACK\t(%s)\t%s\t%s\t%s\t%+d\n' "$STACK_LABEL" "$f" "$a" "$d" $((a - d))
+  } | column -t -s $'\t'
+}
+
+if [ "$GROUP" = 1 ] && [ ${#PATHS[@]} -gt 1 ]; then
+  for p in "${PATHS[@]}"; do
+    printf '== %s\n' "$p"
+    table "$p"
+    printf '\n'
+  done
+  printf '== combined: %s\n' "${PATHS[*]}"
+  table "${PATHS[@]}"
+elif [ ${#PATHS[@]} -gt 0 ]; then
+  table "${PATHS[@]}"
+  printf '\nfiltered to: %s\n' "${PATHS[*]}"
+else
+  table
+fi
