@@ -179,6 +179,11 @@ eval "$(mise activate zsh)"
 
 if command -v wt >/dev/null 2>&1; then eval "$(command wt config shell init zsh)"; fi
 
+# try: dated experiment directories under ~/src/tries. The binary comes from
+# workstation/home.nix. home-manager only wires the shell function into shells
+# it manages, and this file is not one of them, so define it here.
+if command -v tryme >/dev/null 2>&1; then eval "$(command tryme init "$HOME/src/tries")"; fi
+
 # One line when main has commits this machine has not pulled. It reads the
 # last fetch, so it costs no network here; see doc/DOTTY.md.
 [[ -x "$HOME/.scripts/dotty" ]] && "$HOME/.scripts/dotty" hint

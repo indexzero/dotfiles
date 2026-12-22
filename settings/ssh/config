@@ -1,0 +1,55 @@
+# Let macOS-only options (UseKeychain) be skipped on Linux instead of erroring.
+IgnoreUnknown UseKeychain
+
+# Per-machine settings (keys, private hosts) live in this untracked file, if present.
+Include ~/.ssh/config.local
+
+# ---------------------------------------------------------------------------
+# GitHub
+#
+# Which host and port pairs accept SSH:
+#   ssh.github.com:443   yes  (github-443, and the default for github.com)
+#   ssh.github.com:22    yes  (github-ssh-22)
+#   github.com:22        yes  (github-22, GitHub's standard address)
+#   github.com:443       no   (HTTPS web server, not SSH)
+#
+# Order: SSH does not try paths in turn. Every connection uses exactly one
+# path, chosen by the Host alias in the remote URL. Remotes use
+# git@github.com:OWNER/REPO, so the default is ssh.github.com:443, which gets
+# through most firewalls. If it fails, fall back by hand in this order:
+#   1. github-22       github.com:22
+#   2. github-ssh-22   ssh.github.com:22  (other hostname and IPs, same port)
+#
+# Use another path for a single git command (origin and tracking refs unchanged):
+#   git -c url."git@github-22:".insteadOf="git@github.com:" push
+#
+# Test one path:
+#   ssh -T github-22
+#
+# Every path shares GitHub's host keys, so HostKeyAlias lets one
+# known_hosts entry for github.com cover all of them.
+# ---------------------------------------------------------------------------
+Host github.com github-443
+  HostName ssh.github.com
+  Port 443
+
+Host github-ssh-22
+  HostName ssh.github.com
+  Port 22
+
+Host github-22
+  HostName github.com
+  Port 22
+
+Host github.com github-443 github-ssh-22 github-22
+  User git
+  HostKeyAlias github.com
+
+# ---------------------------------------------------------------------------
+# Defaults for all hosts. This block must stay last: SSH uses the first value
+# it finds for each setting, so anything above takes precedence.
+# ---------------------------------------------------------------------------
+Host *
+  AddKeysToAgent yes
+  UseKeychain yes
+  ServerAliveInterval 60

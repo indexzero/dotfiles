@@ -56,7 +56,8 @@ install/nix        # or, from the clone's workstation/: devenv machines deploy c
 | Category | Owner |
 |---|---|
 | CLI tools (`brew.d/Brewfile.cli`) | **home.nix** (exa→eza, xsv→xan; ccat/nono/googleworkspace-cli stay brew; the font is Brewfile.terminal) |
-| try (`tryme` + shell function) | **home.nix** (`programs.try`, via the try.rs flake) |
+| try (`tryme` binary) | **home.nix** (`programs.try.package` in `home.packages`, via the try.rs flake) |
+| try (shell function) | `dotfiles/.zshrc` (`tryme init`); home-manager does not manage zsh here |
 | starship / atuin binaries | **home.nix** (configs still `settings/`, next slice) |
 | wrapper (`flake.nix`) | **devenv.nix** + **devenv.yaml** (one local Machine; devenv itself added inline) |
 | everything else | `install/setup.sh`, as always |
