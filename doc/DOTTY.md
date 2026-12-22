@@ -270,12 +270,13 @@ evaluates nothing. It asks three questions in order.
 ```
   nix is installed?            ✗  nothing in workstation/ has reached this host
   workstation/ is deployed?    ✗  nix is here, the profile is not
-  each program wins on PATH?   ~  shadowed: another copy is found first
+  each package wins on PATH?   ~  shadowed: another copy is found first
 ```
 
-A shadowed program is an advisory. It is the normal state of a host partway
-from brew to nix, and it is how two copies of one tool go unnoticed.
-`dotty doctor -v nix` names each program and the copy that wins.
+A shadowed package is an advisory. It is the normal state of a host partway
+from brew to nix, and it is how two copies of one tool go unnoticed. The lens
+counts packages and not programs, because coreutils alone is a hundred
+programs. `dotty doctor -v nix` names each package and the copy that wins.
 
 ## A host that never moved in
 
