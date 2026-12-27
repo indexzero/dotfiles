@@ -122,10 +122,10 @@ function git-origin-all-branches() {
 }
 
 #
-# _png_savings (src dst)
+# _image_savings (src dst)
 # Prints the size change from src to dst
 #
-function _png_savings() {
+function _image_savings() {
   local before after
   before=$(wc -c < "$1" | tr -d ' ')
   after=$(wc -c < "$2" | tr -d ' ')
@@ -149,7 +149,7 @@ function tinypng() {
     pngquant --quality=65-85 --skip-if-larger --strip --force --output "$dst" -- "$src"
     code=$?
     case $code in
-      0) oxipng -o max --strip safe -q "$dst" && _png_savings "$src" "$dst" ;;
+      0) oxipng -o max --strip safe -q "$dst" && _image_savings "$src" "$dst" ;;
       98) echo "tinypng: $src: skipped, already smaller than pngquant can make it" >&2 ;;
       99) echo "tinypng: $src: skipped, too many colours to reach quality 65" >&2 ;;
       *) echo "tinypng: $src: pngquant failed (exit $code)" >&2 ;;
@@ -170,7 +170,35 @@ function tinypngll() {
   for src in "$@"; do
     [ -f "$src" ] || { echo "tinypngll: $src: no such file" >&2; continue; }
     dst="${src%.[pP][nN][gG]}-tinyll.png"
-    oxipng -o max --strip safe -q --out "$dst" -- "$src" && _png_savings "$src" "$dst"
+    oxipng -o max --strip safe -q --out "$dst" -- "$src" && _image_savings "$src" "$dst"
+  done
+}
+
+#
+# tinyjpg (file.jpg...)
+# Recompress JPEGs at quality 82, keeping only smaller <name>-tiny.jpg files.
+#
+function tinyjpg() {
+  [ $# -eq 0 ] && { echo "usage: tinyjpg <file.jpg>..." >&2; return 1; }
+  command -v magick > /dev/null || { echo "tinyjpg: magick not found (brew install imagemagick)" >&2; return 1; }
+
+  local src dst tmp
+  for src in "$@"; do
+    [ -f "$src" ] || { echo "tinyjpg: $src: no such file" >&2; continue; }
+    case "$src" in
+      *.[jJ][pP][gG]|*.[jJ][pP][eE][gG]) dst="${src%.*}-tiny.jpg" ;;
+      *) echo "tinyjpg: $src: expected .jpg or .jpeg" >&2; continue ;;
+    esac
+    tmp=$(mktemp -- "$dst.XXXXXX") || continue
+    if ! magick jpeg:- -auto-orient +profile '!icc,*' -interlace Plane -quality 82 jpeg:- < "$src" > "$tmp"; then
+      echo "tinyjpg: $src: compression failed" >&2
+    elif [ "$(wc -c < "$tmp")" -ge "$(wc -c < "$src")" ]; then
+      echo "tinyjpg: $src: skipped, already smaller or the same size" >&2
+    elif mv -f -- "$tmp" "$dst"; then
+      _image_savings "$src" "$dst"
+      continue
+    fi
+    rm -f -- "$tmp"
   done
 }
 
